@@ -33,6 +33,7 @@ FAST = HoldTimings(
     cleanup_timeout=5,
     max_holds_per_owner=2,
     shutdown_after_hold=0,
+    wake_grace=0,
 )
 
 

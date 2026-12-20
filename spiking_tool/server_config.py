@@ -139,6 +139,7 @@ class ServerConfig:
         timings = HoldTimings(
             max_boot_attempts=int(_number(env, "HOLD_MAX_BOOT_ATTEMPTS", defaults.max_boot_attempts)),
             wake_timeout=_number(env, "HOLD_WAKE_TIMEOUT_SECONDS", defaults.wake_timeout),
+            wake_grace=_number(env, "HOLD_WAKE_GRACE_SECONDS", defaults.wake_grace),
             boot_timeout=_number(env, "HOLD_BOOT_TIMEOUT_SECONDS", defaults.boot_timeout),
             pre_gamertag_deadline=_number(env, "HOLD_PRE_GAMERTAG_DEADLINE_SECONDS", defaults.pre_gamertag_deadline),
             invite_window=_number(env, "HOLD_INVITE_WINDOW_SECONDS", defaults.invite_window),

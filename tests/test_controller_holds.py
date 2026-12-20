@@ -88,6 +88,24 @@ class HoldViewTests(unittest.TestCase):
             self.assertEqual((self.rows[key].state, self.rows[key].actions), (state, actions), key)
         self.assertEqual(self.rows["foxtrot"].detail, "game did not reach the main menu in time")
 
+    def test_a_wake_shows_its_progress_in_the_row(self) -> None:
+        def row(wake):
+            snapshot = {"api_enabled": True, "holds": [], "pool": [pool_entry("delta", online=False, wake=wake)]}
+            return hold_view.build_rows(snapshot)[0]
+
+        held = row({"state": "held", "at": "2026-12-20T18:30:00+00:00"})
+        self.assertTrue(held.state.startswith("Waking at "))
+        self.assertEqual((held.level, held.actions), ("busy", ("forget_hold_pc",)))  # no second Wake while one is pending
+        sent = row({"state": "sent", "at": "2026-12-20T18:30:00+00:00"})
+        self.assertEqual((sent.state, sent.level, sent.actions), ("Waking", "busy", ("forget_hold_pc",)))
+        self.assertTrue(sent.detail.startswith("Wake sent at "))
+        failed = row({"state": "failed", "at": "2026-12-20T18:30:00+00:00"})
+        self.assertEqual((failed.state, failed.level, failed.actions), ("Off", "warn", ("wake_client", "forget_hold_pc")))
+        self.assertTrue(failed.detail.startswith("Did not wake up"))
+        # Once it is online the row is an ordinary one again, whatever the server still says about the wake.
+        awake = hold_view.build_rows({"api_enabled": True, "holds": [], "pool": [pool_entry("delta", wake={"state": "sent", "at": "x"})]})[0]
+        self.assertEqual(awake.state, "Ready")
+
     def test_a_wake_problem_is_a_note_on_idle_rows(self) -> None:
         problem = "Fast Startup is still on"
         snapshot = {

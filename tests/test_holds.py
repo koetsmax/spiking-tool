@@ -13,11 +13,13 @@ from spiking_tool.holds import (
     PHASE_RELEASED,
     HoldManager,
     HoldTimings,
+    iso_time,
 )
 
 TIMINGS = HoldTimings(
     max_boot_attempts=3,
     wake_timeout=240,
+    wake_grace=60,
     boot_timeout=300,
     pre_gamertag_deadline=1200,
     invite_window=300,
@@ -527,6 +529,115 @@ class WakeTests(unittest.TestCase):
         self.manager.drain()
         self.manager.tick(800.0)
         self.assertEqual([effect for effect in self.manager.drain() if effect.kind == "shutdown_pc"], [])
+
+    def wakes(self) -> list[str]:
+        return [effect.target for effect in self.manager.drain() if effect.kind == "wake"]
+
+    def shutdowns(self) -> list[str]:
+        return [effect.target for effect in self.manager.drain() if effect.kind == "shutdown_pc"]
+
+    def test_a_pc_that_just_disconnected_is_woken_only_after_the_grace_period(self) -> None:
+        online(self.manager, "Sleepy", now=0.0)
+        self.manager.client_offline("sleepy", 100.0)
+        ack = self.manager.request("bot", "r1", "x", 110.0)
+        self.assertTrue(ack["accepted"])
+        self.assertIn("finish shutting down", ack["message"])
+        self.assertEqual(self.wakes(), [])
+        self.manager.tick(159.0)
+        self.assertEqual(self.wakes(), [])
+        self.manager.tick(160.0)
+        effects = self.manager.drain()
+        self.assertEqual([effect.target for effect in effects if effect.kind == "wake"], ["sleepy"])
+        self.assertEqual(bot_updates(effects)[-1]["message"], "Waking the PC")
+        self.manager.tick(170.0)
+        self.assertEqual(self.wakes(), [])  # sent once
+        # The time the PC gets to wake up counts from the packet, not from the request.
+        self.manager.tick(399.0)
+        self.assertEqual(self.manager.holds["bot:r1"].state, "booting")
+        self.manager.tick(400.0)
+        self.assertEqual(self.manager.holds["bot:r1"].state, "failed")
+
+    def test_a_pc_that_has_been_off_for_a_while_is_woken_at_once(self) -> None:
+        online(self.manager, "Sleepy", now=0.0)
+        self.manager.client_offline("sleepy", 100.0)
+        self.manager.request("bot", "r1", "x", 160.0)
+        self.assertEqual(self.wakes(), ["sleepy"])
+
+    def test_a_held_back_wake_is_dropped_when_its_hold_is_released_first(self) -> None:
+        online(self.manager, "Sleepy", now=0.0)
+        self.manager.client_offline("sleepy", 100.0)
+        self.manager.request("bot", "r1", "x", 110.0)
+        self.manager.release("bot", "r1", 120.0)
+        self.manager.tick(200.0)
+        self.assertEqual(self.wakes(), [])
+        # Switched on by hand later, it is not shut down: the server never woke it.
+        online(self.manager, "Sleepy", now=1000.0)
+        self.manager.tick(5000.0)
+        self.assertEqual(self.shutdowns(), [])
+
+    def test_a_manual_wake_is_held_back_too(self) -> None:
+        online(self.manager, "Sleepy", now=0.0)
+        self.manager.client_offline("sleepy", 100.0)
+        self.assertEqual(self.manager.manual_wake("sleepy", 110.0), 50.0)
+        self.assertEqual(self.wakes(), [])
+        self.manager.tick(160.0)
+        self.assertEqual(self.wakes(), ["sleepy"])
+        self.assertEqual(self.manager.manual_wake("sleepy", 500.0), 0.0)
+        self.assertEqual(self.wakes(), ["sleepy"])
+
+    def test_the_controller_can_follow_a_wake(self) -> None:
+        def wake_status():
+            return next(entry for entry in self.manager.snapshot()["pool"] if entry["key"] == "sleepy")["wake"]
+
+        online(self.manager, "Sleepy", now=0.0)
+        self.manager.client_offline("sleepy", 100.0)
+        self.assertIsNone(wake_status())
+        self.manager.manual_wake("sleepy", 110.0)
+        self.assertEqual(wake_status(), {"state": "held", "at": iso_time(160.0)})
+        self.manager.drain()
+        self.manager.tick(160.0)
+        self.assertEqual(wake_status(), {"state": "sent", "at": iso_time(160.0)})
+        self.assertIn("controller", [effect.kind for effect in self.manager.drain()])
+        self.manager.tick(399.0)
+        self.assertEqual(wake_status()["state"], "sent")
+        self.manager.tick(400.0)
+        self.assertEqual(wake_status(), {"state": "failed", "at": iso_time(160.0)})
+        self.assertIn("controller", [effect.kind for effect in self.manager.drain()])
+        self.manager.manual_wake("sleepy", 1000.0)
+        self.assertEqual(wake_status(), {"state": "sent", "at": iso_time(1000.0)})
+        online(self.manager, "Sleepy", now=1060.0)
+        self.assertIsNone(wake_status())
+
+    def test_a_woken_pc_stays_on_after_a_hold_that_did_not_end_by_the_bot(self) -> None:
+        # The hold fails on the PC.
+        self.manager.request("bot", "r1", "x", 0.0)
+        online(self.manager, "Sleepy", now=60.0)
+        self.manager.client_progress("sleepy", "bot:r1", PHASE_READY, {}, 100.0)
+        self.manager.client_progress("sleepy", "bot:r1", PHASE_FAILED, {"reason": "join_timeout"}, 200.0)
+        self.manager.client_progress("sleepy", "bot:r1", PHASE_RELEASED, {}, 210.0)
+        self.assertEqual(self.manager.holds["bot:r1"].state, "failed")
+        self.manager.tick(5000.0)
+        self.assertEqual(self.shutdowns(), [])
+
+        # The next hold on the same PC is stopped from the controller.
+        self.manager.request("bot", "r2", "x", 5100.0)
+        self.manager.client_progress("sleepy", "bot:r2", PHASE_READY, {}, 5200.0)
+        self.manager.client_progress("sleepy", "bot:r2", PHASE_HOLDING, {}, 5300.0)
+        self.assertTrue(self.manager.operator_stop(hold_id="bot:r2", now=5400.0))
+        self.manager.client_progress("sleepy", "bot:r2", PHASE_RELEASED, {}, 5410.0)
+        self.manager.tick(9000.0)
+        self.assertEqual(self.shutdowns(), [])
+
+        # A later hold the bot releases does shut it down: the server woke this PC.
+        self.manager.request("bot", "r3", "x", 9100.0)
+        self.manager.client_progress("sleepy", "bot:r3", PHASE_READY, {}, 9200.0)
+        self.manager.client_progress("sleepy", "bot:r3", PHASE_HOLDING, {}, 9300.0)
+        self.manager.release("bot", "r3", 9400.0)
+        self.manager.client_progress("sleepy", "bot:r3", PHASE_RELEASED, {}, 9410.0)
+        self.manager.tick(10009.0)
+        self.assertEqual(self.shutdowns(), [])
+        self.manager.tick(10010.0)
+        self.assertEqual(self.shutdowns(), ["sleepy"])
 
     def test_forget_only_removes_idle_offline_pcs(self) -> None:
         online(self.manager, "Awake")

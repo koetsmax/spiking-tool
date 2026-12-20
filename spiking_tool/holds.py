@@ -78,6 +78,9 @@ def make_hold_id(owner: str, request_id: str) -> str:
 class HoldTimings:
     max_boot_attempts: int = 3
     wake_timeout: float = 240.0
+    # A PC that just disconnected may still be shutting down, and would ignore a wake packet.
+    # A wake waits until this long after the disconnect before it is sent.
+    wake_grace: float = 60.0
     boot_timeout: float = 300.0
     pre_gamertag_deadline: float = 1200.0
     invite_window: float = 300.0
@@ -85,7 +88,8 @@ class HoldTimings:
     reconnect_grace: float = 120.0
     cleanup_timeout: float = 300.0
     max_holds_per_owner: int = 2
-    # Seconds a PC the server woke stays on after its hold ends; 0 leaves it running.
+    # Seconds a PC the server woke stays on after the bot released its hold, before it is
+    # shut down; 0 leaves it running. A hold that ended any other way leaves the PC on.
     shutdown_after_hold: float = 600.0
     finished_retention: float = 3600.0
 
@@ -113,7 +117,15 @@ class PoolClient:
     busy_hold: Optional[str] = None
     cleanup_deadline: Optional[float] = None
     woken_by_server: bool = False
+    # The bot released the hold this PC was woken for: shut it down once it has been idle long enough.
+    shutdown_when_idle: bool = False
     idle_since: Optional[float] = None
+    offline_since: Optional[float] = None
+    # A wake that is held back until the PC has had time to finish shutting down.
+    wake_at: Optional[float] = None
+    # When the last wake packet went out, until the PC connects; and whether it took too long.
+    wake_sent_at: Optional[float] = None
+    wake_failed: bool = False
 
     @property
     def usable(self) -> bool:
@@ -126,6 +138,14 @@ class PoolClient:
     @property
     def free_wakeable(self) -> bool:
         return self.usable and not self.online and self.wakeable
+
+    def wake_status(self) -> Optional[dict[str, str]]:
+        """Where a wake of this PC stands, for the controller: held back, sent, or not answered."""
+        if self.wake_at is not None:
+            return {"state": "held", "at": iso_time(self.wake_at)}
+        if self.wake_sent_at is not None:
+            return {"state": "failed" if self.wake_failed else "sent", "at": iso_time(self.wake_sent_at)}
+        return None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -143,6 +163,7 @@ class PoolClient:
             "display_problem": self.display_problem,
             "needs_attention": self.needs_attention,
             "busy_hold": self.busy_hold,
+            "wake": self.wake_status(),
         }
 
 
@@ -321,6 +342,10 @@ class HoldManager:
         client.gamertag = gamertag
         client.name = name
         client.online = True
+        client.offline_since = None
+        client.wake_at = None
+        client.wake_sent_at = None
+        client.wake_failed = False
         client.capable = capable
         client.holds_enabled = holds_enabled
         client.healthy = healthy
@@ -375,6 +400,7 @@ class HoldManager:
         if client is None:
             return
         client.online = False
+        client.offline_since = now
         client.afk_enabled = False
         hold = self.hold_for_client(key)
         if hold is not None and not hold.waiting_wake:
@@ -385,6 +411,7 @@ class HoldManager:
             client.cleanup_deadline = None
         if hold is None:
             client.woken_by_server = False
+            client.shutdown_when_idle = False
         self._controller()
 
     def update_client(
@@ -426,11 +453,20 @@ class HoldManager:
         self._controller()
         return True
 
-    def note_manual_wake(self, key: str) -> None:
-        """A wake Max asked for must not trigger the automatic shutdown later."""
+    def manual_wake(self, key: str, now: float) -> float:
+        """
+        Max asked for this PC to be woken. Returns how many seconds the wake is held back
+        (0 = sent now). A PC woken this way is not shut down automatically later.
+        """
         client = self.clients.get(key)
-        if client is not None:
-            client.woken_by_server = False
+        if client is None:
+            self._emit("wake", key)
+            return 0.0
+        client.woken_by_server = False
+        client.shutdown_when_idle = False
+        delay = self._wake(client, now) - now
+        self._controller()
+        return delay
 
     # ------------------------------------------------------------ bot requests
 
@@ -492,7 +528,12 @@ class HoldManager:
         if hold is None:
             return {"ok": False, "reason": "unknown_request"}
         if hold.active:
+            client = self.clients.get(hold.client_key or "")
             self._finish(hold, STATE_DONE, REASON_RELEASED, "Released by the bot", now)
+            if client is not None and client.woken_by_server:
+                # Only this way of ending a hold shuts the PC down again; after an error it
+                # stays on, so what went wrong can be looked at.
+                client.shutdown_when_idle = True
         return {"ok": True, **self.public_view(hold)}
 
     def sync(self, owner: str) -> list[dict[str, Any]]:
@@ -622,15 +663,30 @@ class HoldManager:
             if client.busy_hold is not None and client.cleanup_deadline is not None and now >= client.cleanup_deadline:
                 self._free_client(client, now)
                 self._controller()
+            if client.wake_at is not None and now >= client.wake_at:
+                client.wake_at = None
+                if not client.online:
+                    client.wake_sent_at = now
+                    self._emit("wake", client.key)
+                    hold = self.hold_for_client(client.key)
+                    if hold is not None and hold.waiting_wake:
+                        hold.message = "Waking the PC"
+                        self._bot_update(hold, now)
+                    self._controller()
+            if client.wake_sent_at is not None and not client.wake_failed and now - client.wake_sent_at >= timings.wake_timeout:
+                client.wake_failed = True  # shown in the controller until it connects or is woken again
+                self._controller()
             if (
                 timings.shutdown_after_hold > 0
-                and client.woken_by_server
+                and client.shutdown_when_idle
                 and client.online
                 and client.busy_hold is None
                 and client.idle_since is not None
                 and now - client.idle_since >= timings.shutdown_after_hold
             ):
-                client.woken_by_server = False
+                # ``woken_by_server`` stays until the PC is off: if another hold lands on it
+                # first, that hold's release shuts it down again.
+                client.shutdown_when_idle = False
                 self._emit("shutdown_pc", client.key)
 
         for hold_id, hold in list(self.holds.items()):
@@ -653,12 +709,27 @@ class HoldManager:
             self._reserve(hold, client)
             client.woken_by_server = True
             hold.waiting_wake = True
-            hold.phase_deadline = now + self.timings.wake_timeout
-            hold.message = "Waking the PC"
-            self._emit("wake", client.key)
+            wake_at = self._wake(client, now)
+            hold.phase_deadline = wake_at + self.timings.wake_timeout
+            hold.message = "Waking the PC" if wake_at <= now else "Waiting for the PC to finish shutting down before waking it"
             self._bot_update(hold, now)
             return True
         return False
+
+    def _wake(self, client: PoolClient, now: float) -> float:
+        """Send the wake, or hold it back until the PC has had time to shut down. Returns when it goes out."""
+        wake_at = now
+        if client.offline_since is not None:
+            wake_at = max(now, client.offline_since + self.timings.wake_grace)
+        client.wake_failed = False
+        if wake_at <= now:
+            client.wake_at = None
+            client.wake_sent_at = now
+            self._emit("wake", client.key)
+        else:
+            client.wake_at = wake_at
+            client.wake_sent_at = None
+        return wake_at
 
     @staticmethod
     def _reserve(hold: Hold, client: PoolClient) -> None:
@@ -667,6 +738,7 @@ class HoldManager:
         client.busy_hold = hold.hold_id
         client.cleanup_deadline = None
         client.idle_since = None
+        client.shutdown_when_idle = False
 
     def _start_on_client(self, hold: Hold, client: PoolClient, now: float) -> None:
         hold.waiting_wake = False
@@ -703,6 +775,11 @@ class HoldManager:
             # Stays reserved until it reports ``released`` (or the cleanup timeout passes).
             client.cleanup_deadline = now + self.timings.cleanup_timeout
         else:
+            if client.wake_at is not None:
+                # The wake held back for this hold never went out: it is no longer wanted,
+                # and the server did not wake this PC after all.
+                client.wake_at = None
+                client.woken_by_server = False
             self._free_client(client, now)
 
     def _boot_failed(self, hold: Hold, why: str, now: float, *, from_client: bool = False) -> None:

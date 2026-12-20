@@ -75,6 +75,13 @@ def _since(hold: dict[str, Any]) -> str:
     return local.strftime("%H:%M") if local.date() == datetime.now().astimezone().date() else local.strftime("%d %b %H:%M")
 
 
+def _clock_time(stamp: Any) -> str:
+    try:
+        return datetime.fromisoformat(str(stamp)).astimezone().strftime("%H:%M:%S")
+    except ValueError:
+        return "?"
+
+
 def build_rows(snapshot: Any) -> list[HoldRow]:
     """One row per hold PC the server knows, online or not."""
     if not isinstance(snapshot, dict):
@@ -88,6 +95,8 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
         online = bool(entry.get("online"))
         hold: Optional[dict[str, Any]] = holds_by_client.get(key)
         attention = str(entry.get("needs_attention") or "")
+        wake = entry.get("wake") if isinstance(entry.get("wake"), dict) else {}
+        waking = not online and wake.get("state") in ("held", "sent")
         actions: list[str] = []
         detail, target, hold_id, level = "", "", "", "idle"
 
@@ -111,6 +120,14 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
         elif not online:
             state = "Off" if entry.get("wakeable") else "Off, cannot be woken (no MAC address on record)"
             level = "off"
+            if wake.get("state") == "held":
+                state, level = f"Waking at {_clock_time(wake.get('at'))}", "busy"
+                detail = "It disconnected a moment ago and may still be shutting down, so the wake is held back until then"
+            elif wake.get("state") == "sent":
+                state, level = "Waking", "busy"
+                detail = f"Wake sent at {_clock_time(wake.get('at'))}"
+            elif wake.get("state") == "failed":
+                detail, level = f"Did not wake up after the wake sent at {_clock_time(wake.get('at'))}", "warn"
         elif not entry.get("capable"):
             state, level = "Client too old for holds", "warn"
         elif not entry.get("healthy"):
@@ -141,7 +158,7 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
             if online:
                 actions.append(ACTION_SHUTDOWN)
             else:
-                if entry.get("wakeable"):
+                if entry.get("wakeable") and not waking:
                     actions.append(ACTION_WAKE)
                 actions.append(ACTION_FORGET)
 

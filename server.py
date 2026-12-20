@@ -913,8 +913,10 @@ class SpikingServer:
             if not pool_key:
                 return
             # A PC Max wakes himself is left running; only PCs woken for a hold shut down again.
-            self.holds.note_manual_wake(pool_key)
-            await self._wake(pool_key)
+            delay = self.holds.manual_wake(pool_key, self._clock())
+            if delay > 0:
+                logger.info("Waking %s in %.0f seconds: it disconnected a moment ago and may still be shutting down", pool_key, delay)
+            await self._flush()
 
         @self.sio.event
         async def shutdown_client_pc(sid, data):
