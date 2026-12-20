@@ -143,16 +143,77 @@ class AutomationManager:
         if emit_status:
             await self.emit_status(sio, f"Ship set to {self.ship}")
 
-    async def launch_game(self, sio, leave):
-        self._check_resolution_after_launch = True
-        await self.emit_status(sio,"Launching Game")
+    async def _start_game_from_start_menu(self) -> None:
         keyboard.press_and_release("win")
         await asyncio.sleep(2.5)
         keyboard.write("sea of thieves")
         await asyncio.sleep(1.5)
         keyboard.press_and_release("enter")
         await asyncio.sleep(1.5)
+
+    async def launch_game(self, sio, leave):
+        self._check_resolution_after_launch = True
+        await self.emit_status(sio,"Launching Game")
+        await self._start_game_from_start_menu()
         await self.reset(sio, leave, portspiking=False)
+
+    async def boot_to_menu(self, sio, on_step: Optional[Callable[[str], None]] = None) -> None:
+        """
+        Start a fresh game and stop on the main menu, for a hold.
+
+        Unlike ``reset`` this picks no gamemode or ship. A game that is already running is
+        closed first, so the boot always starts from a known state. The waits loop until
+        the screen appears (or ``stop`` is set), so the caller puts a time limit around
+        this. Raises ``RuntimeError`` naming the step that could not be completed.
+        """
+        step = on_step or (lambda name: None)
+
+        if self.screen.sotgame_running():
+            step("Closing the running game")
+            if not await self.quit_game_gracefully():
+                raise RuntimeError("the running game did not close")
+            await asyncio.sleep(3)
+
+        step("Launching the game")
+        self._check_resolution_after_launch = False
+        await self._start_game_from_start_menu()
+
+        step("Waiting for the game window")
+        if not await asyncio.to_thread(self.screen.wait_until_ready_to_resize, 180.0):
+            raise RuntimeError("the game window did not appear")
+
+        step("Waiting for the start screen")
+        polls = 0
+        while not self.screen.screen_visible("img/start_screen.png"):
+            if self.stop:
+                raise RuntimeError("stopped while waiting for the start screen")
+            if polls % 5 == 0 and not self.screen.should_skip_resize():
+                self.screen.ensure_target_resolution()
+            polls += 1
+            await asyncio.sleep(SCREEN_POLL_SECONDS)
+        result = self.screen.ensure_target_resolution()
+        if result.status == "failed":
+            raise RuntimeError(f"game window is {result.width}x{result.height}, could not set 800x600")
+        await asyncio.sleep(0.3)
+        self.activate_window()
+        await asyncio.sleep(0.2)
+        keyboard.press_and_release("enter")
+
+        step("Waiting for the main menu")
+        if not await self.wait_for_play_screen(sio):
+            raise RuntimeError("stopped while waiting for the main menu")
+        await asyncio.sleep(3)
+        await self.dismiss_popup_if_visible("img/stupid_popup_1.png")
+        await self.dismiss_popup_if_visible("img/stupid_popup_2.png")
+        step("On the main menu")
+
+    async def close_game(self) -> bool:
+        """Close the game for certain: ask nicely first, end the process if it will not go."""
+        if not self.screen.sotgame_running():
+            return True
+        if await self.quit_game_gracefully():
+            return True
+        return await asyncio.to_thread(self.screen.force_kill_game)
 
     async def sail(self, sio, _portspike):
         self.activate_window()

@@ -1,0 +1,25 @@
+# The image is built from an allow-list (see COPY in Dockerfile); this keeps the build context small.
+.git
+.env
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.pyc
+.vscode
+.serena
+build
+dist
+logs
+img
+afk
+SDK
+tests
+docs
+examples
+scripts
+config.toml
+*.exe
+*.stackdump
+tools

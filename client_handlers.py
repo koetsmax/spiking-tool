@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import subprocess
 import traceback
 from typing import Any, Awaitable, Callable, Optional
 
@@ -14,6 +15,8 @@ import sot
 from sot.AntiAfkManager import AntiAfkManager
 from sot.AutomationManager import AutomationManager
 from sot.ConnectionManager import ConnectionManager
+from sot.hold_game import SotHoldGame
+from sot.invite_accept import InviteAcceptor
 from sot.SessionLoadTracker import SessionLoadTracker
 from spiking_tool.client_session import ClientSessionState
 from spiking_tool.client_socket import safe_emit
@@ -22,6 +25,8 @@ from spiking_tool.client_logging import (
     client_log,
     start_client_log_pump,
 )
+from spiking_tool.display_check import check_display
+from spiking_tool.hold_runner import PHASE_FAILED, PHASE_RELEASED, HoldJob, HoldRunner
 from spiking_tool.periodic_checks import (
     PeriodicCheckContext,
     PeriodicCheckResult,
@@ -42,11 +47,27 @@ def register_client_handlers(
     automation: AutomationManager,
     anti_afk_manager: AntiAfkManager,
     state: Optional[ClientSessionState] = None,
-) -> tuple[ClientSessionState, PeriodicCheckRunner]:
+    *,
+    gamertag: str = "",
+    invite_accept: Optional[str] = None,
+) -> tuple[ClientSessionState, PeriodicCheckRunner, Optional[HoldRunner]]:
+    """
+    Wire the client to the server.
+
+    With a ``gamertag`` the client can also run holds for the server (see
+    ``spiking_tool/hold_runner.py``); the returned runner is ``None`` otherwise.
+    """
     if state is None:
         state = ClientSessionState()
 
     identity = {"display_name": client_name}
+    hold_runner: Optional[HoldRunner] = None
+    hold_game: Optional[SotHoldGame] = None
+    afk_stop_reason = {"message": ""}
+
+    def in_hold() -> bool:
+        """During a hold the PC belongs to the hold: fleet commands and spiking settings are ignored."""
+        return hold_runner is not None and hold_runner.active
 
     def selected_client_names(data) -> list[str]:
         if isinstance(data, dict):
@@ -54,6 +75,8 @@ def register_client_handlers(
         return data
 
     def is_selected(data) -> bool:
+        if in_hold():
+            return False
         return identity["display_name"] in selected_client_names(data)
 
     async def emit_client_status(status, *, match: Optional[dict[str, Any]] = None) -> None:
@@ -79,6 +102,12 @@ def register_client_handlers(
 
     async def sync_session_to_server() -> None:
         """Push remembered state after reconnecting to the server/controller."""
+        if in_hold():
+            # Spiking settings stay pinned off; only the hold and anti-AFK are reported.
+            await emit_afk_state(anti_afk_manager.enabled, preserve_status=True)
+            if state.last_afk_status is not None:
+                await emit_afk_status(state.last_afk_status)
+            return
         connection.region = sot.region_from_name(state.region_name)
         connection.portspike = state.portspike
         automation.ship = state.ship_type
@@ -114,6 +143,7 @@ def register_client_handlers(
         )
         await emit_client_status(result.message)
         if anti_afk_manager.enabled:
+            afk_stop_reason["message"] = result.message
             await anti_afk_manager.stop()
 
     periodic_checks = PeriodicCheckRunner(
@@ -126,10 +156,59 @@ def register_client_handlers(
         ),
     )
 
+    if gamertag:
+        hold_game = SotHoldGame(
+            gamertag=gamertag,
+            sio=sio,
+            automation=automation,
+            connection=connection,
+            anti_afk=anti_afk_manager,
+            session_load=session_load,
+            acceptor=InviteAcceptor(invite_accept, log=client_log),
+            remembered_portspike=lambda: state.portspike,
+            log=client_log,
+        )
+
+        async def emit_hold_event(event: str, data: dict) -> bool:
+            return await safe_emit(sio, event, data)
+
+        hold_runner = HoldRunner(hold_game, emit_hold_event, log=client_log)
+
     async def on_afk_state_changed(enabled: bool, preserve_status: bool = False) -> None:
         await emit_afk_state(enabled, preserve_status)
         if enabled:
+            afk_stop_reason["message"] = ""
             client_log("[Health] Anti-AFK enabled — periodic checks will run now", "INFO")
+        if hold_runner is not None:
+            # While holding, anti-AFK stopping on its own (error, failed health check) fails the hold.
+            message = afk_stop_reason["message"]
+            last = state.last_afk_status or {}
+            if not message and last.get("type") == "error":
+                message = str(last.get("message") or "")
+            await hold_runner.on_anti_afk_state(enabled, message)
+
+    async def report_display_health() -> None:
+        if hold_runner is None:
+            return
+        ok, problem = await asyncio.to_thread(check_display)
+        if not ok:
+            client_log(f"[Health] Display check failed: {problem}", "ERROR")
+        await safe_emit(sio, "display_health", {"ok": ok, "message": problem})
+
+    async def report_hold_state_after_connect() -> None:
+        """Replay hold progress and report display health once the connection is usable.
+
+        python-socketio marks the client connected only after the connect handler has returned,
+        and safe_emit drops anything sent before that, so this runs as its own task.
+        """
+        for _ in range(200):
+            if sio.connected:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            return
+        await hold_runner.on_connected()
+        await report_display_health()
 
     anti_afk_manager.set_state_callback(on_afk_state_changed)
     periodic_checks.start()
@@ -140,6 +219,14 @@ def register_client_handlers(
 
     async def shutdown(_data=None) -> None:
         client_log("Shutdown requested from controller", "INFO")
+        if in_hold():
+            # Do not leave the account on someone's ship when the client is killed mid-hold.
+            client_log("[Hold] Client killed during a hold — closing the game", "WARNING")
+            try:
+                await hold_runner.abort_for_shutdown()
+                await asyncio.wait_for(automation.close_game(), 45.0)
+            except Exception:
+                logger.exception("Closing the game for shutdown failed")
         automation.stop = True
         await periodic_checks.stop()
         await anti_afk_manager.stop()
@@ -158,6 +245,8 @@ def register_client_handlers(
         start_client_log_pump()
         logger.info("Connected to server; restoring session state")
         await sync_session_to_server()
+        if hold_runner is not None:
+            asyncio.create_task(report_hold_state_after_connect())
         asyncio.create_task(automation.emit_resolution_metric(sio, force=True))
 
     @sio.event()
@@ -179,6 +268,9 @@ def register_client_handlers(
         if not isinstance(data, dict):
             return
         enabled = bool(data.get("enabled"))
+        if in_hold():
+            client_log("[AFK] Ignoring the controller's anti-AFK switch during a hold", "INFO")
+            return
         client_log(f"[AFK] Controller set anti-AFK to {enabled}", "INFO")
         await anti_afk_manager.set_enabled(enabled)
 
@@ -200,15 +292,18 @@ def register_client_handlers(
 
     @sio.event()
     async def portspiking(data):
-        connection.portspike = data
         state.record_portspike(bool(data))
+        if in_hold():
+            # Remembered for after the hold; applying it now would drop the held connection.
+            return
+        connection.portspike = data
         if not data:
             connection.clear_disconnect()
         print(f"Portspiking set to {connection.portspike}")
 
     @sio.event()
     async def client_ship(data):
-        if data["client"] != identity["display_name"]:
+        if data["client"] != identity["display_name"] or in_hold():
             return
         ship_type = data["ship_type"]
         state.record_ship(ship_type)
@@ -268,7 +363,7 @@ def register_client_handlers(
 
     @sio.event()
     async def invite_request(data):
-        if data["clients"] == identity["display_name"]:
+        if data["clients"] == identity["display_name"] and not in_hold():
             print("Inviting", data["person_to_invite"])
             await automation.invite_request(sio, data["person_to_invite"])
 
@@ -287,11 +382,51 @@ def register_client_handlers(
     async def fix_resolution(data):
         await run_if_selected(data, lambda: automation.report_game_resolution(sio))
 
+    @sio.event()
+    async def hold_start(data):
+        job = HoldJob.from_payload(data)
+        if job is None:
+            client_log(f"[Hold] Ignoring malformed hold_start: {data!r}", "WARNING")
+            return
+        if hold_runner is None:
+            # The server only picks clients with a gamertag, so this should not happen.
+            await safe_emit(sio, "hold_progress", {"hold_id": job.hold_id, "phase": PHASE_FAILED, "message": "client has no gamertag configured"})
+            await safe_emit(sio, "hold_progress", {"hold_id": job.hold_id, "phase": PHASE_RELEASED})
+            return
+        client_log(f"[Hold] Starting hold {job.request_id} for {job.target}", "INFO")
+        await hold_runner.start(job)
+
+    @sio.event()
+    async def hold_end(data):
+        if not isinstance(data, dict) or not isinstance(data.get("hold_id"), str):
+            return
+        if hold_runner is None:
+            await safe_emit(sio, "hold_progress", {"hold_id": data["hold_id"], "phase": PHASE_RELEASED})
+            return
+        await hold_runner.end(data["hold_id"], str(data.get("reason") or ""))
+
+    @sio.event()
+    async def shutdown_pc(data=None):
+        """The server woke this PC for a hold that is over (or the controller asked): power off."""
+        if in_hold():
+            client_log("[Hold] Ignoring a PC shutdown request during a hold", "WARNING")
+            return
+        reason = data.get("reason", "") if isinstance(data, dict) else ""
+        client_log(f"Shutting this PC down in 60 seconds ({reason or 'requested by the server'})", "WARNING")
+        try:
+            subprocess.Popen(["shutdown", "/s", "/t", "60", "/c", "Spiking tool: hold finished, shutting down"])
+        except OSError:
+            logger.exception("Could not start the PC shutdown")
+
     async def on_join(match_data):
         try:
             game = f"{match_data['game_ip']}:{match_data['game_port']}"
             management = f"{match_data['management_ip']}:{match_data['management_port']}"
             client_log(f"Join match game={game} management={management}", "INFO")
+            if in_hold():
+                # The ship being held is not a spiking match: it is not reported or remembered.
+                hold_game.note_join()
+                return
             state.prev_port = int(match_data["management_port"])
             session_load.record_match(state.prev_port)
             state.record_status(match_data["management_port"], match=match_data)
@@ -305,7 +440,7 @@ def register_client_handlers(
 
     connection.events.join += on_join  # pylint: disable=no-member
 
-    return state, periodic_checks
+    return state, periodic_checks, hold_runner
 
 
 def _pending_resolution_metric(automation: AutomationManager) -> dict[str, str]:

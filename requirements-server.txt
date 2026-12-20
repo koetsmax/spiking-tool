@@ -1,0 +1,3 @@
+# What the server container installs. The client and controller keep using requirements.txt.
+python-socketio==5.20.0
+uvicorn==0.57.0

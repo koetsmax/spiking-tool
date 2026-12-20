@@ -232,6 +232,22 @@ class GameScreenMatcher:
         logger.info("Requested game close via WM_CLOSE (pid=%s)", pid)
         return self.wait_for_sotgame_exit(timeout_seconds)
 
+    def force_kill_game(self, timeout_seconds: float = 10.0) -> bool:
+        """
+        Last resort after request_close_game: terminate sotgame.exe.
+
+        Used when a hold has to end and the game ignored WM_CLOSE; leaving the account
+        on someone's ship is worse than skipping the game's own shutdown path.
+        """
+        for proc in psutil.process_iter(["name"]):
+            try:
+                if proc.info.get("name", "").lower() == SOTGAME_PROCESS:
+                    logger.warning("Force-terminating %s (pid=%s)", SOTGAME_PROCESS, proc.pid)
+                    proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return self.wait_for_sotgame_exit(timeout_seconds)
+
     @staticmethod
     def get_client_size(hwnd) -> Tuple[int, int]:
         left, top, right, bottom = win32gui.GetClientRect(hwnd)  # pylint: disable=c-extension-no-member

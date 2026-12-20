@@ -114,9 +114,10 @@ class ActiveColumn(ClientColumnSpec):
         return 56
 
     def populate(self, table, row, column_index, client, window) -> None:
-        was_checked = client.active_checkbox.isChecked() if client.active_checkbox else True
         checkbox = QCheckBox()
-        checkbox.setChecked(was_checked)
+        checkbox.setChecked(client.active)
+        # The server uses the same selection for its automation, so every change is reported.
+        checkbox.toggled.connect(lambda checked, name=client.name: window.set_client_active(name, checked))
         client.active_checkbox = checkbox
         table.setCellWidget(row, column_index, window._centered_cell_widget(checkbox))
 

@@ -1,0 +1,79 @@
+# Builds client.exe on a Windows runner, so no Windows PC is needed to build the client.
+#
+#   Push a tag (git tag 3.6.0-test1 && git push origin 3.6.0-test1)
+#       -> builds the exe from that commit and publishes it as a PRE-RELEASE with client.exe attached.
+#          Download: https://github.com/koetsmax/spiking-tool/releases/download/<tag>/client.exe
+#          Packaged clients only update themselves to the release marked "Latest", so a
+#          pre-release reaches no PC by itself. To roll a version out to every client, untick
+#          "Set as a pre-release" on the release page of the tag that equals VERSION (e.g. 3.6.0).
+#   Run it by hand (Actions tab > Build client > Run workflow, pick a branch)
+#       -> builds the exe and keeps it as a downloadable artifact of the run. No release.
+name: Build client
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # vgamepad's installer would otherwise open the ViGEmBus driver setup and wait for a click.
+      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Check the tag belongs to VERSION in client.py
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path client.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -ne $version -and -not $tag.StartsWith("$version-")) {
+            throw "Tag $tag does not match VERSION $version in client.py. Use $version or $version-<anything>."
+          }
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build client.exe
+        shell: pwsh
+        run: pyinstaller --noconfirm client.spec
+
+      - name: Check the exe
+        shell: pwsh
+        run: |
+          $size = (Get-Item dist\client.exe).Length
+          Write-Output "dist\client.exe is $size bytes"
+          # The client's updater refuses a download under 5 MB.
+          if ($size -lt 5000000) { throw "client.exe is too small to be a real build" }
+
+      - name: Publish as a pre-release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$env:GITHUB_REF_NAME" dist/client.exe
+          --verify-tag --prerelease
+          --title "$env:GITHUB_REF_NAME"
+          --notes "Client build from commit $env:GITHUB_SHA. Pre-release: clients do not update to it by themselves."
+
+      - name: Keep the exe as an artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-exe
+          path: dist/client.exe

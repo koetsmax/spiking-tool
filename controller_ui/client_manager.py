@@ -11,70 +11,6 @@ if TYPE_CHECKING:
     from spiking_tool.match import MatchDetails
 
 
-_REJOIN_COPYABLE_STATUSES = frozenset(
-    {
-        "Rejoining session",
-        "Awaiting rejoin prompt",
-        "Awaiting connection",
-    }
-)
-
-
-def _status_keeps_match_copyable(status, match) -> bool:
-    if match is not None:
-        return True
-    if isinstance(status, int):
-        return True
-    if isinstance(status, str):
-        if status in _REJOIN_COPYABLE_STATUSES:
-            return True
-        if status.startswith("Rejoining "):
-            return True
-        if status.startswith("Loading") or " - Loading" in status:
-            return True
-        if status.startswith("Loaded") or " - Loaded" in status:
-            return True
-        if status == "Waiting to load" or status.endswith(" - Waiting to load"):
-            return True
-    return False
-
-
-def _status_clears_all_match_state(status) -> bool:
-    if not isinstance(status, str):
-        return False
-    if status in (
-        "Pending...",
-        "Searching the seas",
-        "Leaving Game",
-        "Ready",
-        "Starting Game",
-        "Waiting for start screen",
-        "Selecting gamemode",
-        "Selecting ship",
-        "Confirming crew",
-    ):
-        return True
-    if status == "Waiting to load" or status.endswith(" - Waiting to load"):
-        return True
-    return False
-
-
-def _status_clears_stale_port(status) -> bool:
-    if not isinstance(status, str):
-        return False
-    if status.startswith("Loading") or " - Loading" in status:
-        return True
-    if status.startswith("Loaded") or " - Loaded" in status:
-        return True
-    return False
-
-
-def _status_confirms_port(status, match) -> bool:
-    if match is not None:
-        return True
-    return isinstance(status, int)
-
-
 _DEBUG_MATCH_PAYLOAD = {
     "game_ip": "0.0.0.0",
     "game_port": 30700,
@@ -88,6 +24,8 @@ class Client:
     def __init__(self, name: str) -> None:
         self.name = name
         self.simulated = False
+        # Ticked in the "Active" column. The server keeps this too and uses it for its automation.
+        self.active = True
         self.ship_type = "Brigantine"
         self.status = "Pending..."
         self.metrics: dict[str, "MetricState"] = {}
@@ -113,6 +51,8 @@ class ClientManager:
     def __init__(self) -> None:
         self.clients: dict[str, Client] = {}
         self.biggest_match: Optional[int] = None
+        # Display names of clients busy with a hold; fleet actions leave them alone.
+        self.held_clients: set[str] = set()
 
     def add_client(self, name: str) -> None:
         self.clients[name] = Client(name)
@@ -188,7 +128,11 @@ class ClientManager:
         return ordered[:size]
 
     def get_active_clients(self) -> list[str]:
-        return [name for name, client in self.clients.items() if client.active_checkbox and client.active_checkbox.isChecked()]
+        return [
+            name
+            for name, client in self.clients.items()
+            if client.active_checkbox and client.active_checkbox.isChecked() and name not in self.held_clients
+        ]
 
     def get_client(self, name: str) -> Optional[Client]:
         return self.clients.get(name)
@@ -212,41 +156,16 @@ class ClientManager:
         selected_region: str | None = None,
     ) -> None:
         from controller_ui.client_columns import ClickableStatusLabel
-        from spiking_tool.match import MatchDetails
+        from spiking_tool.client_status import apply_status
         from spiking_tool.region_match import match_in_selected_region
-        from spiking_tool.ports import format_client_status
 
         client = self.get_client(name)
         if not client:
             return
 
-        if _status_clears_all_match_state(status):
-            client.match = None
-            client.last_match = None
-            client.port = None
-        elif _status_clears_stale_port(status):
-            client.port = None
-            client.last_match = None
-
-        if match is not None:
-            client.match = MatchDetails.from_payload(match)
-            client.last_match = client.match
-        elif _status_keeps_match_copyable(status, match):
-            if client.match is None and client.last_match is not None and client.port is not None:
-                client.match = client.last_match
-        else:
-            client.match = None
-
-        display_status, port = format_client_status(status, client.port, current_status=client.status)
-        if _status_confirms_port(status, match) and port is not None:
-            client.port = port
-
-        match_for_region = client.match or client.last_match
-        if port is not None and selected_region and match_for_region is not None and not match_in_selected_region(match_for_region, selected_region):
-            if isinstance(status, int):
-                display_status = f"{port} - wrong region"
-            else:
-                display_status = f"{port} - {display_status}"
+        # The same reading of a report as the server's fleet automation uses.
+        in_region = (lambda details: match_in_selected_region(details, selected_region)) if selected_region else None
+        display_status = apply_status(client, status, match, in_selected_region=in_region)
 
         client.status = display_status
         if client.status_label:
@@ -393,10 +312,13 @@ class ClientManager:
             self.biggest_match = None
         self.refresh_all_name_holos(table)
 
-    def reset_clients(self, *, table: "QTableWidget | None" = None) -> None:
+    def reset_clients(self, names: "list[str] | None" = None, *, table: "QTableWidget | None" = None) -> None:
+        """Forget the server of the named clients (default: of every client), as after a reset."""
         from controller_ui.client_columns import ClickableStatusLabel
 
         for client in self.clients.values():
+            if names is not None and client.name not in names:
+                continue
             client.port = None
             client.match = None
             client.last_match = None

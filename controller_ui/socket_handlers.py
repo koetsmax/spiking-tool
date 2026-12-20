@@ -29,10 +29,7 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
     @controller.sio.event()
     def client_connect(data):
         _log_roster_changes(controller, data)
-        controller.change_region()
-        controller.set_port_spike()
-        controller.set_desired_port_mode()
-        controller.set_auto_spike_mode()
+        # Region and port spiking are the server's settings; it gives them to a new client itself.
         controller.client_manager.sync_client_roster(data)
         controller.sort_client_list()
         controller.logging_tab.sync_client_list(controller._sorted_client_names())
@@ -72,7 +69,14 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
             controller.biggest_match_label,
             table=controller.client_table,
         )
-        controller.handle_automation_status(data)
+
+    @controller.sio.event()
+    def fleet_state(data):
+        controller.apply_fleet_state(data)
+
+    @controller.sio.event()
+    def hold_state(data):
+        controller.apply_hold_state(data)
 
     @controller.sio.event()
     def client_metric(data):

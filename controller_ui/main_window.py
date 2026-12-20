@@ -27,19 +27,21 @@ from controller_ui.client_columns import (
 )
 from controller_ui.client_log_store import ClientLogStore
 from controller_ui.client_manager import ClientManager
+from controller_ui.controller_config import load_controller_config
+from controller_ui.holds_tab import HoldsTab
 from controller_ui.logging_tab import LoggingTab
 from controller_ui.socket_handlers import register_socket_handlers
 from sot.Region import core_regions
-from spiking_tool.ship_sail_delay import compute_sail_delay
 from threadedsio import ThreadedSocketClient
 
 _TIP_REJOIN_REQUIRES_PORT_SPIKE = "Rejoin session requires Port spike to be enabled."
 _TIP_AUTO_SPIKE_BLOCKS_MANUAL = (
-    "Disabled while Auto spike mode is running — the controller resets and sails automatically."
+    "Disabled while Auto spike mode is running — the server resets and sails automatically."
 )
 _TIP_DESIRED_PORT_BLOCKS_MANUAL = (
-    "Disabled while Desired port mode is running — the controller resets and sails automatically."
+    "Disabled while Desired port mode is running — the server resets and sails automatically."
 )
+_AUTOMATION_WAITING_FOR_SERVER = "Waiting for the fleet settings from the server…"
 _TIP_AUTO_SPIKE_BLOCKS_DESIRED_PORT = "Turn off Auto spike mode to use Desired port mode."
 _TIP_DESIRED_PORT_BLOCKS_AUTO_SPIKE = "Turn off Desired port mode to use Auto spike mode."
 _TIP_ENTER_PORT = "Enter a port, then click ✓ or click away from the field."
@@ -54,18 +56,25 @@ class ControllerWindow(QMainWindow):
         self.resize(960, 520)
         self.setMinimumSize(720, 400)
 
+        # Server URL and controller key come from controller.toml / environment (see controller_config).
+        self.config = load_controller_config()
         self.sio = sio or ThreadedSocketClient(
-            url="http://ashen.spiker.famkoets.nl",
-            auth={"name": "Controller", "type": "controller"},
+            url=self.config.url,
+            auth=self.config.auth(),
             autostart=False,
         )
         self.client_manager = ClientManager()
         self.log_store = ClientLogStore()
         self._connected_client_roster: set[str] = set()
+        # The fleet settings below belong to the server (spiking_tool/fleet.py). These are copies
+        # of its last "fleet_state"; a change in a widget is sent to the server, never acted on here.
         self.desired_port_mode = False
         self.desired_port = None
         self.auto_spike_mode = False
         self.number_of_ships = None
+        self.fleet_state_received = False
+        # True while widgets are being set from the server, so that does not echo back as a change.
+        self._applying_fleet_state = False
         self.person_to_invite = None
         self._action_buttons: dict[str, QPushButton] = {}
         self._ship_sail_cooldown_spinboxes: dict[str, QDoubleSpinBox] = {}
@@ -84,61 +93,6 @@ class ControllerWindow(QMainWindow):
     def request_client_roster(self) -> None:
         self.sio.emit("request_roster")
 
-    @staticmethod
-    def _client_is_ready(status: str) -> bool:
-        return status == "Ready" or status.endswith(" - Ready")
-
-    def _evaluate_auto_spike_state(self) -> None:
-        if not self.auto_spike_mode or self.number_of_ships is None:
-            return
-
-        all_clients_matched = True
-        all_clients_ready = True
-        for client in self.client_manager.clients.values():
-            if client.port is None:
-                all_clients_matched = False
-            if not self._client_is_ready(str(client.status)):
-                all_clients_ready = False
-
-        if all_clients_matched:
-            for client in self.client_manager.clients.values():
-                if self.client_manager.biggest_match >= int(self.number_of_ships):
-                    print(
-                        f"----------------------MATCH OF {self.number_of_ships} "
-                        f"FOUND WITH {self.client_manager.biggest_match} SHIPS----------------------"
-                    )
-                else:
-                    print(
-                        f"no match of {self.number_of_ships} found. "
-                        f"Biggest match was {self.client_manager.biggest_match} ships"
-                    )
-                    self.emit_client_event("reset", client.name)
-
-        if all_clients_ready:
-            self.emit_sail_staggered()
-
-    def handle_automation_status(self, data: dict) -> None:
-        if self.desired_port_mode and self.desired_port is not None:
-            client = self.client_manager.get_client(data["client"])
-            if isinstance(data["status"], int):
-                from spiking_tool.ports import normalize_port_digits
-
-                status = normalize_port_digits(data["status"])
-                if int(status) != int(self.desired_port.strip()):
-                    print(f"C{client.name}: {int(status)}")
-                    self.emit_client_event("reset", client.name)
-                else:
-                    print(f"----------------------MATCH FOUND: {client.name}----------------------")
-                    self.desired_port_mode = False
-                    self.desired_port = None
-                    self.desired_port_mode_checkbox.setChecked(False)
-                    self._update_control_states()
-            elif data["status"] == "Ready":
-                self.emit_sail_staggered([client.name])
-
-        elif self.auto_spike_mode:
-            self._evaluate_auto_spike_state()
-
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -155,6 +109,8 @@ class ControllerWindow(QMainWindow):
         self.tabs.addTab(self._build_automated_tab(), "Automated")
         self.logging_tab = LoggingTab(self.log_store)
         self.tabs.addTab(self.logging_tab, "Logging")
+        self.holds_tab = HoldsTab(self)
+        self.tabs.addTab(self.holds_tab, "Holds")
         self.tabs.addTab(self._build_debug_tab(), "Debug")
         self.tabs.setMinimumWidth(320)
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -208,7 +164,8 @@ class ControllerWindow(QMainWindow):
 
     def _on_main_tab_changed(self, _index: int) -> None:
         is_logging = self.tabs.currentWidget() is self.logging_tab
-        self.clients_panel.setVisible(not is_logging)
+        # The Logging and Holds tabs need the full width.
+        self.clients_panel.setVisible(not is_logging and self.tabs.currentWidget() is not self.holds_tab)
         if is_logging:
             self.logging_tab.sync_client_list(self._sorted_client_names())
 
@@ -283,6 +240,13 @@ class ControllerWindow(QMainWindow):
         )
         layout.addWidget(ships_row)
 
+        # What the server's automation is doing; it runs there, with or without this window.
+        layout.addWidget(self._section_label("Status"))
+        self.automation_status_label = QLabel(_AUTOMATION_WAITING_FOR_SERVER)
+        self.automation_status_label.setWordWrap(True)
+        self.automation_status_label.setStyleSheet("color: #a6adc8;")
+        layout.addWidget(self.automation_status_label)
+
         layout.addStretch()
         return tab
 
@@ -312,6 +276,7 @@ class ControllerWindow(QMainWindow):
             spin.setDecimals(1)
             spin.setSingleStep(0.5)
             spin.setValue(5.0)
+            spin.valueChanged.connect(self._send_sail_cooldowns)
             self._ship_sail_cooldown_spinboxes[ship_type] = spin
             cooldown_form.addRow(ship_type, spin)
         layout.addLayout(cooldown_form)
@@ -496,48 +461,68 @@ class ControllerWindow(QMainWindow):
                     manual_disabled_tip,
                 )
 
+    # ---------------------------------------------------------- fleet settings
+    #
+    # The server owns these. A widget change is sent as "set_fleet_setting"; the server answers
+    # every controller with "fleet_state", and apply_fleet_state() makes the widgets follow.
+
+    def _send_fleet_setting(self, name: str, value) -> None:
+        if self._applying_fleet_state:
+            return
+        self.sio.emit("set_fleet_setting", {"name": name, "value": value})
+
     def change_region(self, *_args):
-        self.sio.emit("region", self.region_combo.currentText())
+        self._send_fleet_setting("region", self.region_combo.currentText())
 
     def set_port_spike(self, *_args):
-        self.sio.emit("portspiking", self.portspike_checkbox.isChecked())
+        self._send_fleet_setting("portspike", self.portspike_checkbox.isChecked())
         self._update_control_states()
 
     def set_desired_port_mode(self, checked=None):
+        if self._applying_fleet_state:
+            return
         self.desired_port_mode = self.desired_port_mode_checkbox.isChecked()
-        if self.desired_port_mode and self.auto_spike_mode:
-            self.auto_spike_mode_checkbox.setChecked(False)
+        if self.desired_port_mode:
+            # The server switches auto spike off as well; show it at once.
             self.auto_spike_mode = False
-            self.number_of_ships_entry.clear()
         print(f"Desired port mode set to {self.desired_port_mode}")
-        self._update_control_states()
+        self._send_fleet_setting("desired_port_mode", self.desired_port_mode)
+        self._show_automation_modes()
 
     def set_desired_port(self, *_args):
         port = self.desired_port_entry.text().strip()
-        if not port:
+        if not port or self._applying_fleet_state:
             return
-        self.desired_port = port
-        print(f"Desired port set to {self.desired_port}")
+        print(f"Desired port set to {port}")
+        self._send_fleet_setting("desired_port", port)
 
     def set_auto_spike_mode(self, checked=None):
+        if self._applying_fleet_state:
+            return
         self.auto_spike_mode = self.auto_spike_mode_checkbox.isChecked()
-        if self.auto_spike_mode and self.desired_port_mode:
-            self.desired_port_mode_checkbox.setChecked(False)
-            self.desired_port_mode = False
-            self.desired_port_entry.clear()
-        print(f"Auto spike mode set to {self.auto_spike_mode}")
-        self._update_control_states()
         if self.auto_spike_mode:
-            self._evaluate_auto_spike_state()
+            self.desired_port_mode = False
+        print(f"Auto spike mode set to {self.auto_spike_mode}")
+        self._send_fleet_setting("auto_spike", self.auto_spike_mode)
+        self._show_automation_modes()
 
     def set_number_of_ships(self, *_args):
         ships = self.number_of_ships_entry.text().strip()
-        if not ships:
+        if not ships or self._applying_fleet_state:
             return
-        self.number_of_ships = ships
-        print(f"Number of ships set to {self.number_of_ships}")
-        if self.auto_spike_mode:
-            self._evaluate_auto_spike_state()
+        print(f"Number of ships set to {ships}")
+        self._send_fleet_setting("number_of_ships", ships)
+
+    def _show_automation_modes(self) -> None:
+        """Make the two mode tick boxes show the copies above, without sending anything."""
+        was_applying = self._applying_fleet_state
+        self._applying_fleet_state = True
+        try:
+            self.auto_spike_mode_checkbox.setChecked(self.auto_spike_mode)
+            self.desired_port_mode_checkbox.setChecked(self.desired_port_mode)
+        finally:
+            self._applying_fleet_state = was_applying
+        self._update_control_states()
 
     def set_person_to_invite(self, *_args):
         self.person_to_invite = self.person_to_invite_entry.text()
@@ -549,29 +534,78 @@ class ControllerWindow(QMainWindow):
             for ship_type, spin in self._ship_sail_cooldown_spinboxes.items()
         }
 
-    def emit_sail_staggered(self, client_names: list[str] | None = None) -> None:
-        active_clients = list(client_names or self.client_manager.get_active_clients())
-        fleet_ship_types = []
-        for name in active_clients:
-            client = self.client_manager.get_client(name)
-            if client:
-                fleet_ship_types.append(client.ship_type)
+    def _send_sail_cooldowns(self, *_args) -> None:
+        self._send_fleet_setting("sail_cooldowns", self._ship_sail_cooldowns())
 
-        cooldowns = self._ship_sail_cooldowns()
-        for name in active_clients:
-            client = self.client_manager.get_client(name)
-            if not client:
-                continue
-            delay = compute_sail_delay(client.ship_type, fleet_ship_types, cooldowns)
+    def set_client_active(self, display_name: str, active: bool) -> None:
+        """The "Active" tick of a client changed: the server's automation uses the same selection."""
+        client = self.client_manager.get_client(display_name)
+        if client is None:
+            return
+        client.active = active
+        if self._applying_fleet_state or client.simulated:
+            return
+        self.sio.emit("set_client_active", {"client": display_name, "active": active})
+
+    def apply_fleet_state(self, snapshot) -> None:
+        """The server sent its fleet settings and what its automation is doing; show them."""
+        settings = snapshot.get("settings") if isinstance(snapshot, dict) else None
+        if not isinstance(settings, dict):
+            return
+        self._applying_fleet_state = True
+        try:
+            region = settings.get("region")
+            if isinstance(region, str) and region:
+                if self.region_combo.findText(region) < 0:
+                    self.region_combo.addItem(region)
+                self.region_combo.setCurrentText(region)
+            self.portspike_checkbox.setChecked(bool(settings.get("portspike")))
+
+            self.auto_spike_mode = bool(settings.get("auto_spike"))
+            self.desired_port_mode = bool(settings.get("desired_port_mode"))
+            ships = settings.get("number_of_ships")
+            self.number_of_ships = None if ships is None else str(ships)
+            port = settings.get("desired_port")
+            self.desired_port = port if isinstance(port, str) else None
+            # Leave a field alone while someone is typing in it.
+            if not self.number_of_ships_entry.hasFocus():
+                self.number_of_ships_entry.setText(self.number_of_ships or "")
+            if not self.desired_port_entry.hasFocus():
+                self.desired_port_entry.setText(self.desired_port or "")
+
+            cooldowns = settings.get("sail_cooldowns")
+            if isinstance(cooldowns, dict):
+                for ship_type, spin in self._ship_sail_cooldown_spinboxes.items():
+                    seconds = cooldowns.get(ship_type)
+                    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and not spin.hasFocus():
+                        spin.setValue(float(seconds))
+
+            for entry in snapshot.get("clients") or []:
+                if not isinstance(entry, dict):
+                    continue
+                client = self.client_manager.get_client(entry.get("name"))
+                if client is None:
+                    continue
+                client.active = bool(entry.get("active", True))
+                if client.active_checkbox is not None:
+                    client.active_checkbox.setChecked(client.active)
+
+            automation = snapshot.get("automation")
+            message = str(automation.get("message") or "") if isinstance(automation, dict) else ""
+            self.automation_status_label.setText(message or "Automation is off.")
+            self._show_automation_modes()
+        finally:
+            self._applying_fleet_state = False
+        self.fleet_state_received = True
+
+    def emit_sail_staggered(self, client_names: list[str] | None = None) -> None:
+        """Tell clients to sail. The server staggers them by ship type, bigger ships first."""
+        targets = list(client_names or self.client_manager.get_active_clients())
+        if not targets:
+            return
+        for name in targets:
             self._set_last_pressed("sail", name)
-            self.sio.emit(
-                "client_event",
-                {
-                    "event": "sail",
-                    "clients": [name],
-                    "sail_delay_seconds": delay,
-                },
-            )
+        self.sio.emit("client_event", {"event": "sail", "clients": targets})
 
     def emit_client_event(self, event, *args):
         if event == "sail" and not args:
@@ -585,7 +619,7 @@ class ControllerWindow(QMainWindow):
         active_clients = list(args) if args else self.client_manager.get_active_clients()
         self.sio.emit("client_event", {"event": event, "clients": active_clients})
         if event == "reset":
-            self.client_manager.reset_clients(table=self.client_table)
+            self.client_manager.reset_clients(active_clients, table=self.client_table)
             self.client_manager.update_biggest_match(
                 self.biggest_match_label,
                 table=self.client_table,
@@ -658,6 +692,18 @@ class ControllerWindow(QMainWindow):
         self.client_manager.set_client_afk_enabled(display_name, enabled)
         self.refresh_afk_status_column_visibility()
         self.sio.emit("set_anti_afk", {"client": display_name, "enabled": enabled})
+
+    def emit_hold_action(self, event: str, payload: dict) -> None:
+        """Hold management from the Holds tab: stop_hold, set_holds_enabled, wake_client, and so on."""
+        print(f"Hold action {event}: {payload}")
+        self.sio.emit(event, payload)
+
+    def apply_hold_state(self, snapshot) -> None:
+        """A new hold overview arrived from the server."""
+        for client_name, line in self.holds_tab.apply_snapshot(snapshot):
+            self.log_store.append(client_name, line)
+            self.logging_tab.append_log(client_name, line)
+        self.client_manager.held_clients = self.holds_tab.held_clients
 
     def kill_client(self, display_name: str) -> None:
         print(f"Kill requested for {display_name}")

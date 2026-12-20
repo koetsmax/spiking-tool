@@ -1,10 +1,10 @@
 # One-time fix for Windows Defender / SmartScreen false positives on this project.
 # Right-click PowerShell -> Run as administrator, then:
-#   Set-ExecutionPolicy -Scope Process Bypass; & ".\defender_exclusions.ps1"
+#   Set-ExecutionPolicy -Scope Process Bypass; & ".\scripts\defender_exclusions.ps1"
 
 #Requires -RunAsAdministrator
 
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)  # repo root
 $paths = @(
     $root
     "C:\Python313"
