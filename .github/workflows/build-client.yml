@@ -1,71 +1,91 @@
-# Builds client.exe on a Windows runner, so no Windows PC is needed to build the client.
-# The scheme is the one of Ashen Macros 2.0.
+# Builds client.exe on a Windows runner and publishes it as a GitHub release.
+# Versions, tags and pre-releases work as in Ashen Macros 2.0 (its release.yml):
 #
-#   Push a tag that is VERSION in client.py (python scripts/bump_version.py --rev --release)
-#       -> builds the exe from that commit and publishes it as a release with client.exe attached.
-#          Download: https://github.com/koetsmax/spiking-tool/releases/download/<tag>/client.exe
-#          The release becomes "Latest", and every packaged client updates to it at its next start.
-#   Push a tag whose message contains "(prerelease)" (add --prerelease to the command above)
-#       -> the same build, published as a PRE-RELEASE. Only clients with
-#          update_prereleases = true in config.toml update to it.
+#   python scripts/release.py -Bump rev -Prerelease
+#       -> bumps the version file, commits, tags v<version> with the message
+#          "Release <version> (prerelease)" and pushes. This workflow builds the tag and
+#          publishes a PRE-RELEASE: only clients with update_prereleases = true take it.
+#   python scripts/release.py -Bump rev
+#       -> the same without "(prerelease)": the release becomes "Latest" and every packaged
+#          client updates to it at its next start.
 #   Run it by hand (Actions tab > Build client > Run workflow, pick a branch)
 #       -> builds the exe and keeps it as a downloadable artifact of the run. No release.
 name: Build client
- 
+
 on:
   push:
-    tags: ["*"]
+    tags:
+      - "v*"
   workflow_dispatch:
- 
+
 permissions:
   contents: write
- 
+
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
- 
-      - uses: actions/setup-python@v7
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # Need full history + annotated tag messages for prerelease detection.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
- 
-      - name: Check the tag and read whether it is a pre-release
-        id: release
-        if: github.ref_type == 'tag'
+
+      - name: Read version from tag / file
+        id: version
         shell: pwsh
         run: |
-          $version = (Select-String -Path client.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
-          $tag = $env:GITHUB_REF_NAME
-          $fromTag = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
-          if ($fromTag -ne $version) {
-            throw "Tag $tag does not match VERSION $version in client.py. Set VERSION with scripts/bump_version.py and tag exactly that value."
+          $fromFile = "$(& python scripts/get_version.py)".Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $fromFile) {
+            Write-Error "The version file could not be read"
+            exit 1
           }
- 
-          # The tag's own message decides; without one (a tag made with plain "git tag"), the
-          # message of the tagged commit. The checkout does not always bring the tag's message
-          # along, so it is fetched here.
-          git fetch origin "refs/tags/${tag}:refs/tags/${tag}" --force 2>$null
-          $message = (git tag -l --format="%(contents)" $tag 2>$null | Out-String).Trim()
-          if (-not $message) {
-            $message = (git log -1 --pretty=%B $tag 2>$null | Out-String).Trim()
+          $isPrerelease = $false
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $fromTag = $env:GITHUB_REF_NAME
+            if ($fromTag.StartsWith("v")) { $fromTag = $fromTag.Substring(1) }
+            if ($fromTag -ne $fromFile) {
+              Write-Error "Tag version '$fromTag' does not match version file '$fromFile'"
+              exit 1
+            }
+
+            # Prefer annotated tag message; fall back to tagged commit message.
+            # Shallow checkouts / missing tag objects used to yield an empty message
+            # and silently ship as latest instead of prerelease.
+            git fetch origin "refs/tags/${env:GITHUB_REF_NAME}:refs/tags/${env:GITHUB_REF_NAME}" --force 2>$null
+            $tagMessage = (git tag -l --format="%(contents)" $env:GITHUB_REF_NAME 2>$null | Out-String).Trim()
+            if (-not $tagMessage) {
+              $tagMessage = (git log -1 --pretty=%B $env:GITHUB_REF_NAME 2>$null | Out-String).Trim()
+            }
+            $isPrerelease = $tagMessage -match "(?i)\(prerelease\)"
+            Write-Host "Tag message: $tagMessage"
           }
-          $prerelease = $message -match "(?i)\(prerelease\)"
-          Write-Output "Tag message: $message"
-          Write-Output "Pre-release: $prerelease"
-          "prerelease=$($prerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
- 
-      - name: Install dependencies
+          Write-Host "Version: $fromFile"
+          Write-Host "Prerelease: $isPrerelease"
+
+          "version=$fromFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$fromFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPrerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
+
+      - name: Install Python dependencies
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
- 
+
       - name: Build client.exe
         shell: pwsh
-        run: pyinstaller --noconfirm client.spec
- 
+        run: |
+          pyinstaller --noconfirm client.spec
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
+
       - name: Check the exe
         shell: pwsh
         run: |
@@ -73,29 +93,22 @@ jobs:
           Write-Output "dist\client.exe is $size bytes"
           # The client's updater refuses a download under 5 MB.
           if ($size -lt 5000000) { throw "client.exe is too small to be a real build" }
- 
-      - name: Publish the release
+
+      - name: Create GitHub Release
         if: github.ref_type == 'tag'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ steps.release.outputs.prerelease }}
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          if ($env:PRERELEASE -eq "true") {
-            $channel = "--prerelease"
-            $notes = "Client build from commit $env:GITHUB_SHA. Pre-release: only clients with update_prereleases = true update to it."
-          } else {
-            $channel = "--latest"
-            $notes = "Client build from commit $env:GITHUB_SHA. Every client updates to it at its next start."
-          }
-          gh release create $tag dist/client.exe --verify-tag $channel --title $tag --notes $notes
-          if ($LASTEXITCODE -ne 0) { throw "The release $tag could not be published" }
- 
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.version }}
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/client.exe
+
       - name: Keep the exe as an artifact
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: client-exe
           path: dist/client.exe
- 
