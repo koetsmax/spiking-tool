@@ -23,7 +23,7 @@ ACTION_TOOLTIPS = {
     ACTION_STOP_HOLD: "End this hold now. The bot is told it was stopped by staff.",
     ACTION_CLEAR_ATTENTION: "The problem is fixed: let this PC take holds again.",
     ACTION_WAKE: "Send a Wake-on-LAN packet. A PC woken here is not shut down automatically.",
-    ACTION_SHUTDOWN: "Power this PC off in 60 seconds.",
+    ACTION_SHUTDOWN: "Close the game and power this PC off at once.",
     ACTION_FORGET: "Remove this switched-off PC from the list. It returns when it connects again.",
 }
 

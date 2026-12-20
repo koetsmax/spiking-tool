@@ -430,8 +430,6 @@ def register_client_handlers(
     async def fix_resolution(data):
         await run_if_selected(data, lambda: automation.report_game_resolution(sio))
 
-    shutdown_requested = {"pending": False}
-
     @sio.event()
     async def hold_start(data):
         job = HoldJob.from_payload(data)
@@ -444,14 +442,6 @@ def register_client_handlers(
             await safe_emit(sio, "hold_progress", {"hold_id": job.hold_id, "phase": PHASE_RELEASED})
             return
         client_log(f"[Hold] Starting hold {job.request_id} for {job.target}", "INFO")
-        if shutdown_requested["pending"]:
-            # The shutdown asked for after the previous hold is still counting down, and this hold needs the PC.
-            shutdown_requested["pending"] = False
-            client_log("[Hold] Cancelling the PC shutdown that was counting down", "WARNING")
-            try:
-                await asyncio.to_thread(subprocess.run, ["shutdown", "/a"], capture_output=True, timeout=15, check=False)
-            except (OSError, subprocess.TimeoutExpired):
-                logger.exception("Could not cancel the PC shutdown")
         await hold_runner.start(job)
 
     @sio.event()
@@ -470,10 +460,19 @@ def register_client_handlers(
             client_log("[Hold] Ignoring a PC shutdown request during a hold", "WARNING")
             return
         reason = data.get("reason", "") if isinstance(data, dict) else ""
-        client_log(f"Shutting this PC down in 60 seconds ({reason or 'requested by the server'})", "WARNING")
+        client_log(f"Shutting this PC down ({reason or 'requested by the server'})", "WARNING")
+        # The game goes first, so Windows does not cut it off. After a hold it is closed already.
         try:
-            subprocess.Popen(["shutdown", "/s", "/t", "60", "/c", "Spiking tool: hold finished, shutting down"])
-            shutdown_requested["pending"] = True
+            if not await asyncio.wait_for(automation.close_game(), 45.0):
+                client_log("The game did not close; shutting down anyway", "WARNING")
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Closing the game before the PC shutdown failed")
+        if in_hold():
+            client_log("[Hold] A hold started in the meantime; not shutting down", "WARNING")
+            return
+        try:
+            # At once, with no countdown: there is nothing left to wait for, and nothing a new hold would have to cancel.
+            subprocess.Popen(["shutdown", "/s", "/t", "0"])
         except OSError:
             logger.exception("Could not start the PC shutdown")
 
