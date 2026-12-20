@@ -51,12 +51,15 @@ def _app_dir() -> str:
 
 def _unpack_templates() -> None:
     """Write the template pictures packed into client.exe into ``img`` beside it."""
+    if not _running_frozen():
+        return
+    target = os.path.join(_app_dir(), "img")
     source = bundled_templates_dir()
     if source is None:
+        logger.warning("This build has no template pictures packed in; using what is in %s", target)
         return
-    written = unpack_templates(source, os.path.join(_app_dir(), "img"))
-    if written:
-        logger.info("Template pictures written from this build: %s", ", ".join(written))
+    written = unpack_templates(source, target)
+    logger.info("Template pictures from this build: %d written to %s%s", len(written), target, f" ({', '.join(written)})" if written else "")
 
 
 def _config_path() -> str:
