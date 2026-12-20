@@ -507,6 +507,28 @@ class ShieldingTests(ServerTestCase):
         await self.hold_pc()
         await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["online"] and not data["pool"][0]["wake_problem"])
 
+    async def test_an_unattended_setup_problem_is_remembered_while_the_pc_is_off(self) -> None:
+        controller = await self.controller()
+        problem = "Windows does not sign in by itself, so the client cannot start after a wake"
+        pc = await self.hold_pc(setup_problem=problem)
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["setup_problem"] == problem)
+        await pc.close()
+        await controller.wait_for("hold_state", lambda data: data["pool"] and not data["pool"][0]["online"] and data["pool"][0]["setup_problem"] == problem)
+        with open(self.registry_path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["clients"][0]["setup_problem"], problem)
+        # Fixed on the PC: the next connection clears it.
+        await self.hold_pc()
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["online"] and not data["pool"][0]["setup_problem"])
+
+    async def test_the_reason_for_a_display_problem_reaches_the_controller(self) -> None:
+        controller = await self.controller()
+        pc = await self.hold_pc(display_ok=False, display_problem="no active display")
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["display_problem"] == "no active display")
+        await pc.emit("display_health", {"ok": True})
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["healthy"] and not data["pool"][0]["display_problem"])
+        await pc.emit("display_health", {"ok": False, "message": "the Windows session is locked"})
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["display_problem"] == "the Windows session is locked")
+
     async def test_holds_switch_and_attention_flag(self) -> None:
         controller = await self.controller()
         pc = await self.hold_pc()
@@ -567,6 +589,21 @@ class WakeAndRestartTests(ServerTestCase):
         woken = await self.hold_pc()
         start = await woken.wait_for("hold_start")
         self.assertEqual(start["hold_id"], "bot:r1")
+
+    async def test_wake_also_goes_out_through_the_configured_interface(self) -> None:
+        await self.stop_server()
+        self.config_overrides = {"wol_interfaces": ("hold-wol",), "wol_broadcasts": ("10.0.20.255",)}
+        await self.start_server()
+        controller = await self.controller()
+        pc = await self.hold_pc()
+        await pc.close()
+        await self.settle()
+        await controller.emit("wake_client", {"key": "holdone"})
+        await self.settle()
+        self.assertEqual(
+            [(options["broadcast"], options.get("interface", "")) for _mac, options in self.wake_calls],
+            [("192.168.1.255", ""), ("10.0.20.255", ""), ("255.255.255.255", ""), ("255.255.255.255", "hold-wol")],
+        )
 
     async def test_registry_survives_a_server_restart_and_can_still_wake(self) -> None:
         pc = await self.hold_pc()

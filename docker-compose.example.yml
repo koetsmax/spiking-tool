@@ -13,6 +13,8 @@ services:
       REQUIRE_CLIENT_KEY: ${REQUIRE_CLIENT_KEY:-false}
       HOLD_API_KEYS: ${HOLD_API_KEYS}
       PORT: ${PORT:-5000}
+      # Only when the hold PCs are in another VLAN: the host's interface in that VLAN.
+      WOL_INTERFACE: ${WOL_INTERFACE:-}
       # Saved state (hold PC list, fleet settings) goes on the volume below.
       REGISTRY_PATH: /data/clients.json
     volumes:

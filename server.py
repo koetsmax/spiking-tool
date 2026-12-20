@@ -88,6 +88,7 @@ class SpikingServer:
                 holds_enabled=entry.holds,
                 wakeable=entry.wakeable,
                 wake_problem=entry.wake_problem,
+                setup_problem=entry.setup_problem,
             )
         self.holds.drain()
         # Pool key -> sid of the connection that currently speaks for that hold PC.
@@ -389,8 +390,16 @@ class SpikingServer:
         if entry is None or not entry.mac:
             logger.warning("Cannot wake %s: no MAC address on record", key)
             return False
-        targets = list(dict.fromkeys([entry.broadcast or DEFAULT_BROADCAST, DEFAULT_BROADCAST]))
-        for broadcast in targets:
+        # (broadcast address, interface). A broadcast does not leave its own network, so the
+        # packet goes everywhere it might help: the PC's own subnet as the client reported
+        # it, any address from WOL_BROADCAST, the server's own network, and every interface
+        # from WOL_INTERFACE (the way into another VLAN).
+        addresses = dict.fromkeys([entry.broadcast or DEFAULT_BROADCAST, *self.config.wol_broadcasts, DEFAULT_BROADCAST])
+        routes = [(address, "") for address in addresses]
+        routes += [(DEFAULT_BROADCAST, interface) for interface in self.config.wol_interfaces]
+        sent: list[str] = []
+        for broadcast, interface in routes:
+            label = f"{broadcast} through {interface}" if interface else broadcast
             try:
                 await asyncio.to_thread(
                     send_magic_packet,
@@ -398,10 +407,15 @@ class SpikingServer:
                     broadcast=broadcast,
                     port=self.config.wol_port,
                     repeats=self.config.wol_repeats,
+                    **({"interface": interface} if interface else {}),
                 )
-            except OSError:
-                logger.exception("Wake-on-LAN packet for %s via %s failed", key, broadcast)
-        logger.info("Sent Wake-on-LAN for %s (%s)", key, ", ".join(targets))
+                sent.append(label)
+            except OSError as error:
+                logger.warning("Wake-on-LAN packet for %s to %s failed: %s", key, label, error)
+        if not sent:
+            logger.error("No Wake-on-LAN packet could be sent for %s", key)
+            return False
+        logger.info("Sent Wake-on-LAN for %s (%s) to %s", key, entry.mac, "; ".join(sent))
         return True
 
     async def _tick_loop(self) -> None:
@@ -482,10 +496,13 @@ class SpikingServer:
             holds_default=bool(parsed.get("holds")),
             version=str(parsed.get("version") or ""),
             wake_problem=str(parsed.get("wol_problem") or "")[:200],
+            setup_problem=str(parsed.get("setup_problem") or "")[:400],
             now=now,
         )
         if entry.wake_problem:
             logger.warning("%s reports a Wake-on-LAN problem: %s", display_name, entry.wake_problem)
+        if entry.setup_problem:
+            logger.warning("%s is not ready to run unattended: %s", display_name, entry.setup_problem)
         self._pool_sids[key] = sid
         hold_status = parsed.get("hold")
         self.holds.client_online(
@@ -497,6 +514,8 @@ class SpikingServer:
             afk_enabled=bool(parsed.get("afk")),
             wakeable=entry.wakeable,
             wake_problem=entry.wake_problem,
+            setup_problem=entry.setup_problem,
+            display_problem=str(parsed.get("display_problem") or "")[:200],
             now=now,
             hold_status=hold_status if isinstance(hold_status, dict) else None,
         )
@@ -834,13 +853,10 @@ class SpikingServer:
             if not pool_key or not isinstance(data, dict):
                 return
             healthy = bool(data.get("ok"))
+            problem = str(data.get("message") or "")[:200]
             if not healthy:
-                logger.warning(
-                    "%s reports a display problem: %s",
-                    self._display_name_for_sid(sid),
-                    str(data.get("message") or "")[:200],
-                )
-            self.holds.update_client(pool_key, healthy=healthy)
+                logger.warning("%s reports a display problem: %s", self._display_name_for_sid(sid), problem)
+            self.holds.update_client(pool_key, healthy=healthy, display_problem=problem)
             await self._flush()
 
         # ---- the controller manages holds and hold PCs

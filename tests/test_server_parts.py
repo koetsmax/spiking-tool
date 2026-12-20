@@ -41,6 +41,23 @@ class WakeOnLanTests(unittest.TestCase):
         self.assertEqual(address, ("192.168.1.255", 9))
         self.assertEqual(packet, wol.build_magic_packet("0123456789ab"))
 
+    def test_send_through_a_chosen_interface(self) -> None:
+        with mock.patch("spiking_tool.wol.socket.socket") as socket_class:
+            sock = socket_class.return_value.__enter__.return_value
+            wol.send_magic_packet("01:23:45:67:89:ab", interface="hold-wol")
+        self.assertEqual(sock.setsockopt.call_args_list[1], mock.call(wol.socket.SOL_SOCKET, wol.socket.SO_BINDTODEVICE, b"hold-wol\0"))
+        self.assertEqual(sock.sendto.call_args[0][1], ("255.255.255.255", 9))
+        self.assertFalse(wol.interface_exists("no-such-interface-0"))
+
+    def test_wake_settings(self) -> None:
+        config = ServerConfig.from_env({"WOL_INTERFACE": " hold-wol , eth1.30 ,", "WOL_BROADCAST": "10.0.20.255"})
+        self.assertEqual(config.wol_interfaces, ("hold-wol", "eth1.30"))
+        self.assertEqual(config.wol_broadcasts, ("10.0.20.255",))
+        self.assertEqual(ServerConfig.from_env({}).wol_interfaces, ())
+        with self.assertLogs("spiking_tool.server_config", level="WARNING") as logs:
+            ServerConfig(wol_interfaces=("no-such-interface-0",)).log_summary()
+        self.assertTrue(any("no such network interface" in line for line in logs.output))
+
 
 class RegistryTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -31,10 +31,29 @@ def build_magic_packet(mac: str) -> bytes:
     return b"\xff" * 6 + bytes.fromhex(normalize_mac(mac)) * 16
 
 
-def send_magic_packet(mac: str, *, broadcast: str = DEFAULT_BROADCAST, port: int = DEFAULT_PORT, repeats: int = 3) -> None:
-    """Broadcast a magic packet. There is never a reply; the PC connecting is the only proof."""
+def send_magic_packet(mac: str, *, broadcast: str = DEFAULT_BROADCAST, port: int = DEFAULT_PORT, repeats: int = 3, interface: str = "") -> None:
+    """
+    Broadcast a magic packet. There is never a reply; the PC connecting is the only proof.
+
+    A broadcast stays inside its own network. With ``interface`` the packet leaves through
+    that network interface instead of the one the default route uses, which is how a server
+    with a second interface in the hold PCs' VLAN reaches them (Linux only).
+    """
     packet = build_magic_packet(mac)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if interface:
+            bind_to_device = getattr(socket, "SO_BINDTODEVICE", None)
+            if bind_to_device is None:
+                raise OSError(f"sending through a chosen interface ({interface}) is only possible on Linux")
+            sock.setsockopt(socket.SOL_SOCKET, bind_to_device, interface.encode() + b"\0")
         for _ in range(max(1, repeats)):
             sock.sendto(packet, (broadcast or DEFAULT_BROADCAST, port))
+
+
+def interface_exists(name: str) -> bool:
+    try:
+        socket.if_nametoindex(name)
+        return True
+    except OSError:
+        return False

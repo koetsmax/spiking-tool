@@ -101,7 +101,7 @@ try {
             $all = @(Get-WmiObject -Namespace root\HP\InstrumentedBIOS -Class HP_BIOSEnumeration -ErrorAction Stop)
             $bios.available = $true
             foreach ($item in $all) {
-                if ("$($item.Name)" -match 'Wake on LAN|Power Savings|Deep Sleep') {
+                if ("$($item.Name)" -match 'Wake|WOL|Power Savings|Deep Sleep') {
                     $bios.settings += [ordered]@{ name = "$($item.Name)"; current = "$($item.CurrentValue)"; possible = @($item.PossibleValues | ForEach-Object { "$_" }); value = "$($item.Value)" }
                 }
             }
@@ -149,6 +149,8 @@ _BIOS_RULES: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     (r"s5 maximum power savings", ("Disable", "Disabled", "Off"), False),
     (r"deep sleep", ("Off", "Disable", "Disabled"), False),
 )
+# The rules above that are the wake switch itself (the others only get in its way).
+_WAKE_RULES = (0, 1)
 
 
 @dataclass(frozen=True)
@@ -156,8 +158,9 @@ class WakeSetup:
     problem: str  # "" when Windows is ready to be woken
     changes: tuple[str, ...] = ()
     adapter: str = ""
-    # True when the BIOS could be read (an HP PC); otherwise its setting is not known.
-    bios_checked: bool = False
+    # The BIOS settings that were read, as "name = value, ..." ("" when the BIOS cannot be
+    # read, which is every PC that is not an HP: its setting is then simply not known).
+    bios_read: str = ""
 
     @property
     def ok(self) -> bool:
@@ -207,18 +210,34 @@ def _bios_values(setting: dict) -> tuple[str, list[str]]:
     return current, possible
 
 
-def plan_bios_changes(settings: Any) -> list[tuple[str, str]]:
-    """Which HP BIOS settings to change so the PC wakes from shutdown: (name, new value)."""
+@dataclass(frozen=True)
+class BiosReview:
+    changes: tuple[tuple[str, str], ...] = ()  # (setting name, new value)
+    seen: tuple[str, ...] = ()  # every setting read, as "name = value", for the log
+    wake_setting_found: bool = False  # a setting that switches waking on or off was among them
+    unclear: tuple[str, ...] = ()  # settings that look wrong but offer no value this code knows
+
+
+def review_bios(settings: Any) -> BiosReview:
+    """Compare the HP BIOS settings that were read with what waking from shutdown needs."""
+    if isinstance(settings, dict):  # PowerShell writes a one-item list as a bare object
+        settings = [settings]
     changes: list[tuple[str, str]] = []
+    seen: list[str] = []
+    unclear: list[str] = []
+    wake_setting_found = False
     for setting in settings if isinstance(settings, list) else []:
         if not isinstance(setting, dict):
             continue
         name = str(setting.get("name") or "").strip()
-        rule = next((rule for rule in _BIOS_RULES if re.fullmatch(rule[0], name.lower())), None)
-        if rule is None:
-            continue
-        _pattern, wanted, any_on_value_is_fine = rule
         current, possible = _bios_values(setting)
+        seen.append(f"{name} = {current or '(unknown)'}")
+        index = next((number for number, rule in enumerate(_BIOS_RULES) if re.fullmatch(rule[0], name.lower())), None)
+        if index is None:
+            continue
+        _pattern, wanted, any_on_value_is_fine = _BIOS_RULES[index]
+        if index in _WAKE_RULES:
+            wake_setting_found = True
         if current.lower() in (value.lower() for value in wanted):
             continue
         if any_on_value_is_fine and current and current.lower() not in _OFF_VALUES:
@@ -227,32 +246,47 @@ def plan_bios_changes(settings: Any) -> list[tuple[str, str]]:
         target = next((by_lower[value.lower()] for value in wanted if value.lower() in by_lower), None)
         if target is not None:
             changes.append((name, target))
-    return changes
+        else:
+            unclear.append(f"{name} = {current or '(unknown)'} (choices: {', '.join(possible) or 'none listed'})")
+    return BiosReview(tuple(changes), tuple(seen), wake_setting_found, tuple(unclear))
 
 
-def bios_outcome(bios: Any, apply: Callable[[list[tuple[str, str]]], Any]) -> tuple[list[str], list[str]]:
+def plan_bios_changes(settings: Any) -> list[tuple[str, str]]:
+    """Which HP BIOS settings to change so the PC wakes from shutdown: (name, new value)."""
+    return list(review_bios(settings).changes)
+
+
+def bios_outcome(bios: Any, apply: Callable[[list[tuple[str, str]]], Any]) -> tuple[list[str], list[str], str]:
     """
     Set the HP BIOS up for waking. ``bios`` is the script's BIOS section (None on other makes),
-    ``apply`` carries the changes out. Returns (changes made, problems).
+    ``apply`` carries the changes out.
+
+    Returns (changes made, problems, what was read). The last is "" when the BIOS was not
+    read; nothing is ever called fine without a wake setting actually having been seen.
     """
     if not isinstance(bios, dict):
-        return [], []
+        return [], [], ""
     if not bios.get("available"):
         error = str(bios.get("error") or "").strip()
-        return [], [f"the HP BIOS settings could not be read ({error})" if error else "the HP BIOS settings could not be read"]
-    plan = plan_bios_changes(bios.get("settings"))
+        return [], [f"the HP BIOS settings could not be read ({error})" if error else "the HP BIOS settings could not be read"], ""
+    review = review_bios(bios.get("settings"))
+    read = ", ".join(review.seen) or "no wake or power setting at all"
+    problems: list[str] = []
+    if not review.wake_setting_found:
+        problems.append("no Wake-on-LAN setting was found in the HP BIOS; check it by hand")
+    problems.extend(f"the BIOS setting {text} could not be set automatically" for text in review.unclear)
+    plan = list(review.changes)
     if not plan:
-        return [], []
+        return [], problems, read
     names = ", ".join(name for name, _value in plan)
     if bios.get("password"):
-        return [], [f"the BIOS has a setup password, so Wake-on-LAN could not be switched on there ({names})"]
+        return [], [f"the BIOS has a setup password, so Wake-on-LAN could not be switched on there ({names})", *problems], read
     answer = apply(plan)
     results = answer.get("results") if isinstance(answer, dict) else None
     if isinstance(results, dict):  # PowerShell writes a one-item list as a bare object
         results = [results]
     codes = {str(item.get("name")): item.get("code") for item in results or [] if isinstance(item, dict)}
     changes: list[str] = []
-    problems: list[str] = []
     for name, value in plan:
         code = codes.get(name)
         if code == 0:
@@ -260,7 +294,7 @@ def bios_outcome(bios: Any, apply: Callable[[list[tuple[str, str]]], Any]) -> tu
         else:
             reason = _BIOS_RETURN_CODES.get(code, "no answer" if code is None else f"code {code}")
             problems.append(f"the BIOS refused {name!r} = {value!r}: {reason}")
-    return changes, problems
+    return changes, problems, read
 
 
 def parse_report(output: str) -> Any:
@@ -308,13 +342,13 @@ def ensure_wake_on_lan(mac: str, run: Optional[Callable[[str, dict[str, str]], t
             return run(_BIOS_SCRIPT, {"SPIKING_TOOL_BIOS_CHANGES": changes})[0]
 
         bios = report.get("bios") if isinstance(report, dict) else None
-        bios_changes, bios_problems = bios_outcome(bios, apply)
+        bios_changes, bios_problems, bios_read = bios_outcome(bios, apply)
         problem = "; ".join(text for text in (setup.problem, *bios_problems) if text)
         return WakeSetup(
             problem=problem[:MAX_PROBLEM_LENGTH],
             changes=setup.changes + tuple(bios_changes),
             adapter=setup.adapter,
-            bios_checked=isinstance(bios, dict) and bool(bios.get("available")),
+            bios_read=bios_read,
         )
     except Exception as error:  # pylint: disable=broad-except
         return WakeSetup(problem=f"the Wake-on-LAN check could not run ({type(error).__name__}: {error})"[:MAX_PROBLEM_LENGTH])

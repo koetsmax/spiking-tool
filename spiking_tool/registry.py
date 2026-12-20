@@ -30,6 +30,9 @@ class RegistryEntry:
     version: str = ""
     # What the client last said is wrong with its Wake-on-LAN setup ("" = fine or not reported).
     wake_problem: str = ""
+    # What else the client last said is missing for running unattended (automatic sign-in,
+    # the virtual display). Kept while the PC is off: it explains why a woken PC stays away.
+    setup_problem: str = ""
 
     @property
     def wakeable(self) -> bool:
@@ -89,6 +92,7 @@ class ClientRegistry:
         holds_default: bool = False,
         version: str = "",
         wake_problem: str = "",
+        setup_problem: str = "",
         now: float,
     ) -> RegistryEntry:
         """Remember a hold PC that just connected.
@@ -104,6 +108,7 @@ class ClientRegistry:
         entry.name = name
         entry.version = version
         entry.wake_problem = wake_problem
+        entry.setup_problem = setup_problem
         entry.last_seen = now
         if mac:
             try:

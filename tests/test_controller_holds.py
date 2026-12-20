@@ -104,6 +104,21 @@ class HoldViewTests(unittest.TestCase):
         # The counts do not change: the PC still works while it is on.
         self.assertEqual(hold_view.summary_line(snapshot), hold_view.summary_line(SNAPSHOT))
 
+    def test_setup_and_display_problems_are_spelled_out(self) -> None:
+        snapshot = {
+            "api_enabled": True,
+            "holds": SNAPSHOT["holds"],
+            "pool": [dict(entry, wake_problem="Fast Startup is still on", setup_problem="Windows does not sign in by itself", display_problem="no active display") for entry in SNAPSHOT["pool"]],
+        }
+        rows = {row.key: row for row in hold_view.build_rows(snapshot)}
+        self.assertEqual(
+            rows["delta"].detail,
+            "Wake-on-LAN problem: Fast Startup is still on; Not ready to run unattended: Windows does not sign in by itself",
+        )
+        self.assertEqual((rows["golf"].state, rows["golf"].detail), ("Display problem", "no active display"))
+        # Without a reason from the client the old general text stays.
+        self.assertEqual({row.key: row for row in hold_view.build_rows(SNAPSHOT)}["golf"].detail, "Screen capture does not work on this PC")
+
     def test_held_names_and_summary(self) -> None:
         self.assertEqual(hold_view.held_client_names(SNAPSHOT), {"PC-alpha", "PC-bravo", "PC-kilo"})
         self.assertEqual(hold_view.summary_line(SNAPSHOT), "Hold API open  ·  2 running  ·  1 ready  ·  1 can be woken")

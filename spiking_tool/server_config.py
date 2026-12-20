@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional
 
 from spiking_tool.holds import HoldTimings
+from spiking_tool.wol import interface_exists
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,11 @@ def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in _TRUE
+
+
+def _names(env: Mapping[str, str], name: str) -> tuple[str, ...]:
+    """A comma-separated setting as a tuple, without empty entries."""
+    return tuple(part.strip() for part in (env.get(name) or "").split(",") if part.strip())
 
 
 def _number(env: Mapping[str, str], name: str, default: float) -> float:
@@ -111,6 +117,11 @@ class ServerConfig:
     fleet_state_path: str = ""
     wol_port: int = 9
     wol_repeats: int = 3
+    # Network interfaces the wake packet is also sent out of (WOL_INTERFACE): needed when the
+    # hold PCs are in another VLAN than the server's main connection.
+    wol_interfaces: tuple[str, ...] = ()
+    # Extra broadcast addresses to send the wake packet to (WOL_BROADCAST).
+    wol_broadcasts: tuple[str, ...] = ()
     timings: HoldTimings = field(default_factory=HoldTimings)
 
     def owner_for_api_key(self, provided: object) -> Optional[str]:
@@ -147,6 +158,8 @@ class ServerConfig:
             fleet_state_path=_fleet_state_path(env),
             wol_port=int(_number(env, "WOL_PORT", 9)),
             wol_repeats=int(_number(env, "WOL_REPEATS", 3)),
+            wol_interfaces=_names(env, "WOL_INTERFACE"),
+            wol_broadcasts=_names(env, "WOL_BROADCAST"),
             timings=timings,
         )
 
@@ -201,6 +214,13 @@ class ServerConfig:
             logger.info("Hold API enabled for: %s", ", ".join(sorted(self.hold_api_keys)))
         else:
             logger.info("Hold API disabled (HOLD_API_KEYS is not set)")
+        for interface in self.wol_interfaces:
+            if interface_exists(interface):
+                logger.info("Wake-on-LAN packets also go out through %s", interface)
+            else:
+                logger.warning("WOL_INTERFACE names %s, but this machine has no such network interface: hold PCs behind it cannot be woken", interface)
+        if self.wol_broadcasts:
+            logger.info("Wake-on-LAN packets also go to %s", ", ".join(self.wol_broadcasts))
         if self.registry_path:
             logger.info("Hold PC list: %s", self.registry_path)
         if self.fleet_state_path:

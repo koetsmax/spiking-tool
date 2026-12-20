@@ -105,6 +105,10 @@ class PoolClient:
     wakeable: bool = False
     # What the client says is wrong with its Wake-on-LAN setup ("" = fine, or not reported).
     wake_problem: str = ""
+    # What else it says is missing for running unattended (automatic sign-in, virtual display).
+    setup_problem: str = ""
+    # Why the screen cannot be captured, while ``healthy`` is False.
+    display_problem: str = ""
     needs_attention: str = ""
     busy_hold: Optional[str] = None
     cleanup_deadline: Optional[float] = None
@@ -135,6 +139,8 @@ class PoolClient:
             "afk_enabled": self.afk_enabled,
             "wakeable": self.wakeable,
             "wake_problem": self.wake_problem,
+            "setup_problem": self.setup_problem,
+            "display_problem": self.display_problem,
             "needs_attention": self.needs_attention,
             "busy_hold": self.busy_hold,
         }
@@ -273,7 +279,9 @@ class HoldManager:
 
     # ------------------------------------------------------------- pool updates
 
-    def register_known_client(self, gamertag: str, *, name: str = "", holds_enabled: bool = False, wakeable: bool = False, wake_problem: str = "") -> None:
+    def register_known_client(
+        self, gamertag: str, *, name: str = "", holds_enabled: bool = False, wakeable: bool = False, wake_problem: str = "", setup_problem: str = ""
+    ) -> None:
         """Seed the pool from the registry so switched-off PCs can be woken."""
         key = client_key(gamertag)
         if not key:
@@ -285,6 +293,7 @@ class HoldManager:
         client.holds_enabled = holds_enabled
         client.wakeable = wakeable
         client.wake_problem = wake_problem
+        client.setup_problem = setup_problem
 
     def client_online(
         self,
@@ -299,6 +308,8 @@ class HoldManager:
         now: float,
         hold_status: dict[str, Any] | None = None,
         wake_problem: str = "",
+        setup_problem: str = "",
+        display_problem: str = "",
     ) -> None:
         """A hold PC connected. ``hold_status`` is the hold it says it is running, if any."""
         key = client_key(gamertag)
@@ -316,6 +327,8 @@ class HoldManager:
         client.afk_enabled = afk_enabled
         client.wakeable = wakeable
         client.wake_problem = wake_problem
+        client.setup_problem = setup_problem
+        client.display_problem = "" if healthy else display_problem
         if client.busy_hold is None:
             client.idle_since = now
 
@@ -382,6 +395,7 @@ class HoldManager:
         healthy: bool | None = None,
         afk_enabled: bool | None = None,
         wakeable: bool | None = None,
+        display_problem: str = "",
     ) -> None:
         client = self.clients.get(key)
         if client is None:
@@ -390,6 +404,7 @@ class HoldManager:
             client.holds_enabled = holds_enabled
         if healthy is not None:
             client.healthy = healthy
+            client.display_problem = "" if healthy else display_problem
         if afk_enabled is not None:
             client.afk_enabled = afk_enabled
         if wakeable is not None:

@@ -2,6 +2,10 @@
 Gives a hold PC a display when no monitor is attached, using the open-source
 Virtual Display Driver (https://github.com/VirtualDrivers/Virtual-Display-Driver).
 
+The client now installs, enables and checks the driver itself at every start
+(spiking_tool\virtual_display.py), so this script is only needed for -Status or for a PC
+where that is switched off with virtual_display = false.
+
 Screen matching grabs the desktop, and Windows only has a desktop to grab when a display
 is active. Run from an administrator PowerShell:
 
@@ -26,7 +30,7 @@ $fallbackInstanceId = "ROOT\VDD\0000"
 
 function Get-VirtualDisplayDevice {
     Get-PnpDevice -PresentOnly:$false -ErrorAction SilentlyContinue |
-        Where-Object { $_.InstanceId -like "ROOT\VDD\*" -or $_.FriendlyName -like "*Virtual Display Driver*" } |
+        Where-Object { (($_.HardwareID -join " ") -match "MttVDD") -or $_.InstanceId -like "ROOT\VDD\*" -or $_.FriendlyName -like "*Virtual Display Driver*" } |
         Select-Object -First 1
 }
 

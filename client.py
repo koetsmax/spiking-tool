@@ -17,13 +17,16 @@ import logging
 import sot
 from client_handlers import ClientLifecycle, ClientSessionState, register_client_handlers
 from spiking_tool import startup_task
+from spiking_tool.auto_signin import ensure_auto_signin
 from spiking_tool.client_update import maybe_update_client
 from spiking_tool.client_logging import client_logs_dir, install_client_logging
+from spiking_tool.console_session import ConsoleSessionKeeper, is_remote_session
 from spiking_tool.display_check import check_display
 from spiking_tool.net_identity import wake_identity
 from spiking_tool.tray import TrayIcon
+from spiking_tool.virtual_display import ensure_virtual_display
 from spiking_tool.wake_setup import ensure_wake_on_lan
-from spiking_tool.win_console import hide_console_window
+from spiking_tool.win_console import disable_quick_edit, hide_console_window
 
 VERSION = "3.6.0"
 RECONNECT_DELAY_SECONDS = 3
@@ -122,6 +125,18 @@ def _ensure_startup_task(config) -> None:
             result,
             ", and by itself when this user signs in" if start_at_logon else "",
         )
+
+
+def _forget_windows_password(config) -> None:
+    """Take the one-time ``windows_password`` out of config.toml again."""
+    try:
+        if "windows_password" in config:
+            del config["windows_password"]
+        with open(_config_path(), "w", encoding="UTF-8") as f:
+            f.write(tomlkit.dumps(config))
+        logger.info("Automatic sign-in: removed windows_password from config.toml")
+    except Exception as error:  # pylint: disable=broad-except
+        logger.error("Could not remove windows_password from config.toml (%s); delete that line by hand", error)
 
 
 def _start_tray(config, lifecycle: ClientLifecycle, loop: asyncio.AbstractEventLoop) -> None:
@@ -248,7 +263,9 @@ def _config_text(config, key: str) -> str:
 async def main():
     show_console = _show_console()
     install_client_logging(console_output=show_console)
-    if not show_console:
+    if show_console:
+        disable_quick_edit()
+    else:
         hide_console_window()
 
     config = get_config()
@@ -289,7 +306,9 @@ async def main():
     )
 
     wake = {"mac": "", "broadcast": "", "checked": False, "problem": ""}
-    display = {"ok": True}
+    display = {"ok": True, "problem": ""}
+    # What is wrong with this hold PC's unattended setup, shown in the controller's Holds tab.
+    unattended = {"signin": "", "display": ""}
 
     async def prepare_wake_on_lan() -> None:
         """
@@ -308,20 +327,69 @@ async def main():
         wake["problem"] = setup.problem
         for change in setup.changes:
             logger.info("Wake-on-LAN: %s", change)
+        # Always say what the BIOS actually holds, so "fine" can be checked against it.
+        if setup.bios_read:
+            logger.info("Wake-on-LAN: the HP BIOS reads (before any change above): %s", setup.bios_read)
+        else:
+            logger.info("Wake-on-LAN: the BIOS cannot be read on this PC; its Wake-on-LAN setting has to be checked by hand")
         if setup.ok:
-            logger.info(
-                "Wake-on-LAN: Windows is set up for %s; %s",
-                setup.adapter,
-                "the BIOS settings are right too" if setup.bios_checked else "the BIOS setting cannot be seen on this make of PC and has to be checked by hand",
-            )
+            logger.info("Wake-on-LAN: Windows is set up for %s", setup.adapter)
         else:
             logger.error("Wake-on-LAN is not ready: %s", setup.problem)
-    if gamertag:
-        display["ok"], display_problem = check_display()
+    def prepare_auto_signin() -> None:
+        """
+        A hold PC is woken with nobody there, so Windows has to sign in by itself. Check
+        that, and switch it on when config.toml holds a one-time ``windows_password``.
+        """
+        if config.get("auto_signin") is False:
+            return
+        password = _config_text(config, "windows_password")
+        result = ensure_auto_signin(password)
+        if password:
+            # Used or rejected: either way it does not stay in the file.
+            _forget_windows_password(config)
+        unattended["signin"] = result.problem
+        for change in result.changes:
+            logger.info("Automatic sign-in: %s", change)
+        if result.ok:
+            logger.info("Automatic sign-in: Windows signs this user in by itself at every start")
+        else:
+            logger.error("Automatic sign-in is not ready: %s", result.problem)
+
+    def prepare_display() -> None:
+        """Install or repair the virtual display (unless switched off), then test the screen."""
+        if config.get("virtual_display") is not False:
+            result = ensure_virtual_display(spike_tool_temp, remote_session=is_remote_session())
+            unattended["display"] = result.problem
+            for change in result.changes:
+                logger.info("Virtual display: %s", change)
+            for note in result.notes:
+                logger.info("Virtual display: %s", note)
+            if result.ok:
+                logger.info("Virtual display: the driver is installed and switched on")
+            else:
+                logger.error("Virtual display is not ready: %s", result.problem)
+        display["ok"], display["problem"] = check_display()
         if display["ok"]:
             logger.info("Display check passed; this PC can run holds as %s", gamertag)
         else:
-            logger.error("Display check failed: %s", display_problem)
+            logger.error("Display check failed: %s", display["problem"])
+
+    async def after_console_restore() -> None:
+        """The desktop came back from Remote Desktop to this PC's own screen: look at it again."""
+        await asyncio.sleep(3)  # Windows needs a moment to bring the screen up
+        await asyncio.to_thread(prepare_display)
+        if lifecycle.report_display_health is not None:
+            await lifecycle.report_display_health()
+
+    if gamertag:
+        await asyncio.to_thread(prepare_auto_signin)
+        await asyncio.to_thread(prepare_display)
+        if config.get("keep_console_session") is not False:
+            loop = asyncio.get_running_loop()
+            keeper = ConsoleSessionKeeper(on_restored=lambda: asyncio.run_coroutine_threadsafe(after_console_restore(), loop))
+            keeper.start()
+            lifecycle.exit_hooks.append(keeper.stop)
 
     def build_auth() -> dict:
         """Called for every connection attempt, so the server always gets the current state."""
@@ -339,7 +407,9 @@ async def main():
                     "mac": wake["mac"],
                     "broadcast": wake["broadcast"],
                     "display_ok": display["ok"],
+                    "display_problem": display["problem"],
                     "wol_problem": wake["problem"],
+                    "setup_problem": "; ".join(text for text in (unattended["signin"], unattended["display"]) if text),
                     "afk": anti_afk_manager.enabled,
                     "hold": hold_runner.status() if hold_runner is not None else None,
                 }

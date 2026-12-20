@@ -51,6 +51,8 @@ class ClientLifecycle:
 
     request_shutdown: Optional[Callable[[str], Awaitable[None]]] = None
     exit_hooks: list[Callable[[], None]] = field(default_factory=list)
+    # Filled in on a hold PC: check the screen again and tell the server the result.
+    report_display_health: Optional[Callable[[], Awaitable[None]]] = None
 
 
 def register_client_handlers(
@@ -255,6 +257,7 @@ def register_client_handlers(
 
     if lifecycle is not None:
         lifecycle.request_shutdown = shutdown
+        lifecycle.report_display_health = report_display_health
 
     @sio.event()
     async def shutdown_client(data=None):

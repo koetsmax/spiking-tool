@@ -8,7 +8,8 @@ Windows settings for an unattended hold PC. Run once from an administrator Power
   - Wake on Magic Packet on the wired network adapters
 
 It prints the MAC addresses at the end. Wake-on-LAN must also be switched on in the BIOS,
-and Windows has to sign in automatically (see docs\hold-pc-setup.md); neither can be done from here.
+and Windows has to sign in automatically (see docs\hold-pc-setup.md); the client looks after both
+where it can (HP BIOS, and automatic sign-in from windows_password in config.toml).
 #>
 #Requires -RunAsAdministrator
 $ErrorActionPreference = "Stop"
@@ -38,4 +39,4 @@ foreach ($adapter in $adapters) {
 }
 
 Write-Output ""
-Write-Output "Done. Still to do by hand: Wake-on-LAN in the BIOS, and automatic sign-in."
+Write-Output "Done. Wake-on-LAN in the BIOS and automatic sign-in are handled by the client; see docs\hold-pc-setup.md."

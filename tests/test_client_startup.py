@@ -1,10 +1,12 @@
-"""Client start-up pieces that are plain Python: the startup task and the Wake-on-LAN verdict."""
+"""Client start-up pieces that are plain Python: the startup task, the Wake-on-LAN verdict,
+automatic sign-in, the Remote Desktop hand-back and the virtual display."""
 
 from __future__ import annotations
 
 import unittest
 
-from spiking_tool import startup_task, wake_setup
+from spiking_tool import auto_signin, console_session, startup_task, virtual_display, wake_setup
+from spiking_tool.virtual_display import Screen
 
 EXE = r"C:\SpikingTool\client.exe"
 USER = r"HOLD-PC\max"
@@ -214,18 +216,43 @@ class HpBiosTests(unittest.TestCase):
             applied.append(plan)
             return {"results": [{"name": "Wake On LAN", "value": "Boot to Hard Drive", "code": 0}, {"name": "S5 Maximum Power Savings", "value": "Disable", "code": 6}]}
 
-        changes, problems = wake_setup.bios_outcome(self.bios(self.G6), apply)
+        changes, problems, read = wake_setup.bios_outcome(self.bios(self.G6), apply)
         self.assertEqual(len(applied), 1)
         self.assertIn("after the next restart", changes[0])
         self.assertIn("access denied", problems[0])
+        self.assertEqual(read, "Wake On LAN = Disabled, S5 Maximum Power Savings = Enable")
+
+    def test_fine_is_only_said_when_a_wake_setting_was_really_seen(self) -> None:
+        def never(_plan):
+            raise AssertionError("must not be called")
+
+        # Nothing read, or only a side setting: not "fine".
+        self.assertIn("no Wake-on-LAN setting", wake_setup.bios_outcome(self.bios([]), never)[1][0])
+        side_only = [{"name": "S5 Maximum Power Savings", "current": "Disable", "possible": ["Disable", "Enable"]}]
+        self.assertIn("no Wake-on-LAN setting", wake_setup.bios_outcome(self.bios(side_only), never)[1][0])
+        # A name this code has no rule for is listed, not taken for the wake switch.
+        odd = [{"name": "Wake on LAN Power-on Password Policy", "current": "Bypass", "possible": ["Bypass", "Enforce"]}]
+        changes, problems, read = wake_setup.bios_outcome(self.bios(odd), never)
+        self.assertEqual((changes, read), ([], "Wake on LAN Power-on Password Policy = Bypass"))
+        self.assertIn("no Wake-on-LAN setting", problems[0])
+        # Off, but with choices this code does not know: reported, not passed over.
+        unknown = [{"name": "Wake On LAN", "current": "Disabled", "possible": ["Disabled", "Something New"]}]
+        self.assertIn("could not be set automatically", wake_setup.bios_outcome(self.bios(unknown), never)[1][0])
+        # Really fine: the values are given back for the log.
+        good = [
+            {"name": "Wake On LAN", "current": "Boot to Hard Drive", "possible": ["Disabled", "Boot to Network", "Boot to Hard Drive"]},
+            {"name": "S5 Maximum Power Savings", "current": "Disable", "possible": ["Disable", "Enable"]},
+        ]
+        self.assertEqual(wake_setup.bios_outcome(self.bios(good), never), ([], [], "Wake On LAN = Boot to Hard Drive, S5 Maximum Power Savings = Disable"))
+        # One setting arrives as a bare object.
+        self.assertEqual(wake_setup.bios_outcome(self.bios(good[0]), never)[1], [])
 
     def test_nothing_is_tried_without_need_or_against_a_password(self) -> None:
         def never(_plan):
             raise AssertionError("must not be called")
 
-        self.assertEqual(wake_setup.bios_outcome(None, never), ([], []))  # not an HP
-        self.assertEqual(wake_setup.bios_outcome(self.bios([]), never), ([], []))
-        changes, problems = wake_setup.bios_outcome(self.bios(self.G6, password=True), never)
+        self.assertEqual(wake_setup.bios_outcome(None, never), ([], [], ""))  # not an HP
+        changes, problems, _read = wake_setup.bios_outcome(self.bios(self.G6, password=True), never)
         self.assertEqual(changes, [])
         self.assertIn("setup password", problems[0])
         self.assertIn("could not be read", wake_setup.bios_outcome(self.bios([], available=False, error="Invalid namespace"), never)[1][0])
@@ -245,9 +272,280 @@ class HpBiosTests(unittest.TestCase):
         self.assertEqual(calls[0], {"SPIKING_TOOL_WAKE_MAC": "aa:bb:cc:dd:ee:01"})
         self.assertIn('"Boot to Hard Drive"', calls[1]["SPIKING_TOOL_BIOS_CHANGES"])
         self.assertEqual(len(setup.changes), 2)
-        self.assertTrue(setup.bios_checked)
+        self.assertEqual(setup.bios_read, "Wake On LAN = Disabled, S5 Maximum Power Savings = Enable")
         self.assertIn("S5 Maximum Power Savings", setup.problem)  # no answer for the second change
         self.assertFalse(wake_setup.ensure_wake_on_lan("aa", run=lambda _script, _env: (None, "exit code 1")).ok)
+
+
+class FakeSignIn:
+    """Stands in for the Windows side of automatic sign-in."""
+
+    def __init__(self, state: auto_signin.SignInState, *, accepts: str = "secret") -> None:
+        self.state = state
+        self.accepts = accepts
+        self.calls: list[str] = []
+
+    def current_user(self):
+        return "sot", "HOLD-PC"
+
+    def read_state(self):
+        return self.state
+
+    def check_password(self, user, domain, password):
+        self.calls.append("check")
+        return "" if password == self.accepts else "error 1326: The user name or password is incorrect."
+
+    def enable(self, user, domain, password):
+        self.calls.append("enable")
+        self.state = auto_signin.SignInState(enabled=True, user=user, domain=domain, password_stored=True)
+
+
+class AutoSignInTests(unittest.TestCase):
+    ON = auto_signin.SignInState(enabled=True, user="sot", domain="HOLD-PC", password_stored=True)
+    OFF = auto_signin.SignInState()
+
+    def test_review(self) -> None:
+        self.assertEqual(auto_signin.review(self.ON, "SOT"), "")
+        self.assertEqual(auto_signin.review(auto_signin.SignInState(enabled=True, user=r"HOLD-PC\sot"), "sot"), "")
+        self.assertIn("does not sign in by itself", auto_signin.review(self.OFF, "sot"))
+        self.assertIn("as admin by itself, not as sot", auto_signin.review(auto_signin.SignInState(enabled=True, user="admin"), "sot"))
+        self.assertIn("no password", auto_signin.review(auto_signin.SignInState(enabled=True, user="sot", password_stored=False), "sot"))
+
+    def test_already_on_changes_nothing(self) -> None:
+        api = FakeSignIn(self.ON)
+        result = auto_signin.ensure_auto_signin(api=api)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.changes, api.calls), ((), []))
+
+    def test_off_without_a_password_says_what_to_do(self) -> None:
+        result = auto_signin.ensure_auto_signin(api=FakeSignIn(self.OFF))
+        self.assertIn("windows_password", result.problem)
+        self.assertFalse(result.password_consumed)
+        self.assertLessEqual(len(result.problem), auto_signin.MAX_PROBLEM_LENGTH)
+
+    def test_a_password_switches_it_on(self) -> None:
+        api = FakeSignIn(self.OFF)
+        result = auto_signin.ensure_auto_signin("secret", api=api)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.password_consumed)
+        self.assertEqual(api.calls, ["check", "enable"])
+        self.assertIn(r"HOLD-PC\sot", result.changes[0])
+        self.assertNotIn("secret", result.changes[0])
+
+    def test_a_wrong_password_is_never_stored(self) -> None:
+        api = FakeSignIn(self.OFF)
+        result = auto_signin.ensure_auto_signin("wrong", api=api)
+        self.assertEqual(api.calls, ["check"])
+        self.assertIn("not accepted", result.problem)
+        self.assertTrue(result.password_consumed)
+        self.assertNotIn("wrong", result.problem)
+        # Sign-in that already works stays untouched and is not reported as broken.
+        api = FakeSignIn(self.ON)
+        with self.assertLogs("spiking_tool.auto_signin", level="WARNING") as logs:
+            result = auto_signin.ensure_auto_signin("wrong", api=api)
+        self.assertTrue(result.ok)
+        self.assertEqual(api.calls, ["check"])
+        self.assertNotIn("wrong", logs.output[0])
+
+    def test_a_failing_windows_call_is_a_problem_not_a_crash(self) -> None:
+        class Broken(FakeSignIn):
+            def enable(self, user, domain, password):
+                raise OSError("LsaStorePrivateData failed (Windows error 5)")
+
+        result = auto_signin.ensure_auto_signin("secret", api=Broken(self.OFF))
+        self.assertIn("Windows error 5", result.problem)
+        self.assertTrue(result.password_consumed)
+
+
+class ConsoleSessionTests(unittest.TestCase):
+    def keeper(self, state, *, reconnect=lambda session: (True, ""), restored=None):
+        self.reconnected: list[int] = []
+
+        def do_reconnect(session: int):
+            self.reconnected.append(session)
+            return reconnect(session)
+
+        return console_session.ConsoleSessionKeeper(on_restored=restored, read_state=lambda: state, read_session=lambda: 3, reconnect=do_reconnect)
+
+    def test_an_active_session_is_left_alone(self) -> None:
+        self.assertEqual(self.keeper(console_session.WTS_ACTIVE).check_once(), "ok")
+        self.assertEqual(self.reconnected, [])
+        self.assertEqual(self.keeper(None).check_once(), "unknown")
+
+    def test_a_disconnected_session_goes_back_to_the_console(self) -> None:
+        told: list[str] = []
+        keeper = self.keeper(console_session.WTS_DISCONNECTED, restored=lambda: told.append("restored"))
+        self.assertEqual(keeper.check_once(), "restored")
+        self.assertEqual((self.reconnected, told), ([3], ["restored"]))
+
+    def test_a_failed_hand_back_is_reported_and_does_not_raise(self) -> None:
+        told: list[str] = []
+        keeper = self.keeper(console_session.WTS_DISCONNECTED, reconnect=lambda session: (False, "Access is denied"), restored=lambda: told.append("x"))
+        with self.assertLogs("spiking_tool.console_session", level="WARNING") as logs:
+            self.assertEqual(keeper.check_once(), "failed")
+        self.assertIn("Access is denied", logs.output[0])
+        self.assertEqual(told, [])
+
+        def explode(_session):
+            raise OSError("tscon.exe not found")
+
+        with self.assertLogs("spiking_tool.console_session", level="WARNING"):
+            self.assertEqual(self.keeper(console_session.WTS_DISCONNECTED, reconnect=explode).check_once(), "failed")
+
+
+SETTINGS = """<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors>
+        <count>{count}</count>
+    </monitors>
+    <resolutions>
+        <resolution>
+            <width>{width}</width>
+            <height>{height}</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+    </resolutions>
+</vdd_settings>"""
+
+DEVICE_OK = {"instance_id": r"ROOT\DISPLAY\0000", "name": "Virtual Display Driver", "status": "OK", "code": 0, "problem": "CM_PROB_NONE"}
+DEVICE_OFF = dict(DEVICE_OK, status="Error", code=22, problem="CM_PROB_DISABLED")
+VIRTUAL = Screen(device=r"\\.\DISPLAY5", adapter="Virtual Display Driver", monitor="Generic Monitor", monitor_id=r"MONITOR\MTT1337\{x}", primary=True, width=1920, height=1080)
+REAL = Screen(device=r"\\.\DISPLAY1", adapter="Intel(R) UHD Graphics 630", monitor="Generic PnP Monitor", monitor_id=r"MONITOR\HPN360C\{y}", primary=True, width=2560, height=1440)
+
+
+class VirtualDisplayTests(unittest.TestCase):
+    def run_setup(self, answers: dict, *, screens=(VIRTUAL,), remote=False, fetch=None, fixes=()):
+        """ensure_virtual_display with stand-ins; ``answers`` maps a script action to its report."""
+        self.actions: list[str] = []
+        self.resized: list[tuple] = []
+        screens = list(screens)
+
+        def run(_script, env):
+            action = env["SPIKING_TOOL_VDD_ACTION"]
+            self.actions.append(action)
+            answer = answers.get(action, answers["status"])
+            return (answer, "") if answer is not None else (None, "exit code 1")
+
+        def resize(device, width, height):
+            self.resized.append((device, width, height))
+            return ""
+
+        def no_download(_work_dir):
+            raise AssertionError("must not download")
+
+        return virtual_display.ensure_virtual_display(
+            "work",
+            remote_session=remote,
+            run=run,
+            fetch=fetch or no_download,
+            fix_settings=lambda _path: list(fixes),
+            read=lambda: screens,
+            resize=resize,
+            sleep=lambda _seconds: None,
+        )
+
+    def report(self, *devices, **extra) -> dict:
+        return {"devices": list(devices), "settings_path": r"C:\VirtualDisplayDriver\vdd_settings.xml", "changes": [], "errors": [], "output": "", "reboot": False, **extra}
+
+    def test_everything_in_place_changes_nothing(self) -> None:
+        result = self.run_setup({"status": self.report(DEVICE_OK)})
+        self.assertTrue(result.ok)
+        self.assertEqual((result.changes, self.actions, self.resized), ((), ["status"], []))
+
+    def test_a_missing_driver_is_installed(self) -> None:
+        fetched: list[str] = []
+
+        def fetch(work_dir):
+            fetched.append(work_dir)
+            return "work/vdd"
+
+        answers = {"status": self.report(), "install": self.report(DEVICE_OK, output="exit code 0 Device and driver installed")}
+        result = self.run_setup(answers, fetch=fetch)
+        self.assertTrue(result.ok)
+        self.assertEqual((self.actions, fetched), (["status", "install"], ["work"]))
+        self.assertIn("installed the Virtual Display Driver 25.7.23", result.changes[0])
+        self.assertIn("NefCon: exit code 0", result.notes[0])
+
+    def test_a_failed_download_or_install_is_a_problem(self) -> None:
+        def offline(_work_dir):
+            raise OSError("no route to host")
+
+        result = self.run_setup({"status": self.report()}, fetch=offline)
+        self.assertIn("could not be downloaded", result.problem)
+        self.assertEqual(self.actions, ["status"])
+        answers = {"status": self.report(), "install": self.report(errors=["NefCon could not install the driver (exit code 1)"])}
+        result = self.run_setup(answers, fetch=lambda _work_dir: "work/vdd")
+        self.assertIn("exit code 1", result.problem)
+
+    def test_a_disabled_device_is_switched_on(self) -> None:
+        result = self.run_setup({"status": self.report(DEVICE_OFF), "enable": self.report(DEVICE_OK)})
+        self.assertTrue(result.ok)
+        self.assertEqual(self.actions, ["status", "enable"])
+        self.assertEqual(result.changes, ("switched the virtual display device on",))
+        # One PowerShell quirk: a single device comes back as a bare object, not a list.
+        result = self.run_setup({"status": {**self.report(), "devices": DEVICE_OFF}, "enable": {**self.report(), "devices": DEVICE_OK}})
+        self.assertTrue(result.ok)
+
+    def test_a_device_that_stays_broken_is_a_problem(self) -> None:
+        broken = dict(DEVICE_OK, status="Error", code=31, problem="CM_PROB_FAILED_ADD")
+        result = self.run_setup({"status": self.report(broken), "restart": self.report(broken)})
+        self.assertEqual(self.actions, ["status", "restart"])
+        self.assertIn("CM_PROB_FAILED_ADD", result.problem)
+
+    def test_settings_fixes_restart_the_device(self) -> None:
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, fixes=["set the number of virtual monitors to 1"])
+        self.assertTrue(result.ok)
+        self.assertEqual(self.actions, ["status", "restart"])
+        self.assertIn("number of virtual monitors", result.changes[0])
+
+    def test_the_virtual_screen_is_brought_to_1080p(self) -> None:
+        small = Screen(device=r"\\.\DISPLAY5", adapter="Virtual Display Driver", primary=True, width=800, height=600)
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[small])
+        self.assertTrue(result.ok)
+        self.assertEqual(self.resized, [(r"\\.\DISPLAY5", 1920, 1080)])
+        self.assertIn("from 800x600 to 1920x1080", result.changes[0])
+
+    def test_no_virtual_screen(self) -> None:
+        # Nothing on screen at all: the driver is there but gives no picture.
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[])
+        self.assertIn("no screen", result.problem)
+        # A real monitor is attached: capture works without the virtual screen.
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[REAL])
+        self.assertTrue(result.ok)
+        self.assertIn("Intel(R) UHD Graphics 630 2560x1440 (main)", result.notes[0])
+        self.assertEqual(self.resized, [])
+
+    def test_remote_desktop_postpones_the_screen_check(self) -> None:
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[], remote=True)
+        self.assertTrue(result.ok)
+        self.assertIn("Remote Desktop", result.notes[0])
+
+    def test_a_check_that_cannot_run_is_a_problem(self) -> None:
+        self.assertIn("gave no answer", self.run_setup({"status": None}).problem)
+
+    def test_settings_file_fixes(self) -> None:
+        text, fixes = virtual_display.plan_settings_fixes(SETTINGS.format(count=1, width=1920, height=1080))
+        self.assertEqual(fixes, [])
+        text, fixes = virtual_display.plan_settings_fixes(SETTINGS.format(count=0, width=800, height=600))
+        self.assertEqual(len(fixes), 2)
+        self.assertIn("<count>1</count>", text)
+        self.assertEqual(virtual_display.plan_settings_fixes(text), (text, []))  # fixing twice changes nothing more
+        self.assertIn("<width>800</width>", text)
+        self.assertEqual(text.count("<resolution>"), text.count("</resolution>"))
+        # A file without the sections is left alone.
+        self.assertEqual(virtual_display.plan_settings_fixes("<vdd_settings></vdd_settings>")[1], [])
+
+    def test_a_download_with_the_wrong_checksum_is_refused(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                virtual_display.fetch_packages(folder, download=lambda _url: b"not the driver")
+
+    def test_virtual_screens_are_recognised(self) -> None:
+        self.assertTrue(VIRTUAL.is_virtual)
+        self.assertTrue(Screen(device="d", adapter="Something", monitor_id=r"MONITOR\MTT1337\{x}").is_virtual)
+        self.assertFalse(REAL.is_virtual)
 
 
 if __name__ == "__main__":

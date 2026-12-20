@@ -114,7 +114,8 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
         elif not entry.get("capable"):
             state, level = "Client too old for holds", "warn"
         elif not entry.get("healthy"):
-            state, detail, level = "Display problem", "Screen capture does not work on this PC", "warn"
+            state, level = "Display problem", "warn"
+            detail = str(entry.get("display_problem") or "") or "Screen capture does not work on this PC"
         elif entry.get("afk_enabled"):
             state = "Busy with manual anti-AFK"
         elif not entry.get("holds_enabled"):
@@ -122,10 +123,17 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
         else:
             state, level = "Ready", "ok"
 
-        # A PC that cannot be woken still works while it is on, so this is a note, not a state.
+        # A PC that cannot be woken, or cannot start by itself after a wake, still works
+        # while it is on, so these are notes, not states.
+        notes = []
         wake_problem = str(entry.get("wake_problem") or "")
-        if wake_problem and not detail and hold is None:
-            detail = f"Wake-on-LAN problem: {wake_problem}"
+        if wake_problem:
+            notes.append(f"Wake-on-LAN problem: {wake_problem}")
+        setup_problem = str(entry.get("setup_problem") or "")
+        if setup_problem:
+            notes.append(f"Not ready to run unattended: {setup_problem}")
+        if notes and not detail and hold is None:
+            detail = "; ".join(notes)
             if level in ("idle", "ok"):
                 level = "warn"
 
