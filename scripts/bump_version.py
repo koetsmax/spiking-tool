@@ -5,10 +5,13 @@
     python scripts/bump_version.py --train    first build of a new week: today's ISO year and week, 2026.52
 
 Add --release to also commit client.py, tag that commit with the version and push both, which
-starts the build on GitHub. Add --dry-run to only print the version.
+starts the build on GitHub. That build becomes the Latest release, and every client updates
+to it at its next start. Add --prerelease as well for a test build: the tag's message then
+ends in "(prerelease)", the build workflow publishes it as a pre-release, and only clients
+with ``update_prereleases = true`` take it. Add --dry-run to only print the version.
 
 The version is the ``VERSION = "..."`` line in client.py. The build workflow builds a tag only
-when the tag is exactly that value, and every build is published as a pre-release.
+when the tag is exactly that value.
 """
 
 from __future__ import annotations
@@ -80,17 +83,24 @@ def check_tag_is_free(version: str, repo: Path = REPO_ROOT) -> None:
         raise ValueError(f"Tag {version} already exists")
 
 
-def release(version: str, repo: Path = REPO_ROOT) -> None:
+def release_message(version: str, prerelease: bool) -> str:
+    """The commit and tag message. The build workflow looks for "(prerelease)" in it."""
+    return f"Release {version} (prerelease)" if prerelease else f"Release {version}"
+
+
+def release(version: str, repo: Path = REPO_ROOT, *, prerelease: bool = False) -> None:
     """Commit client.py, tag the commit with the version and push branch and tag."""
 
-    def git(*args: str) -> str:
-        return _git(repo, *args)
+    def git(*args: str) -> None:
+        # Not captured: git shows its progress, and can ask for a password or passphrase.
+        subprocess.run(["git", *args], cwd=repo, check=True)
 
-    left_out = [line for line in git("status", "--porcelain").splitlines() if line[3:] != "client.py"]
+    left_out = [line for line in _git(repo, "status", "--porcelain").splitlines() if line[3:] != "client.py"]
     if left_out:
         print("Not committed, so not in this build:", *left_out, sep="\n  ", file=sys.stderr)
-    git("commit", "-m", f"Release {version}", "--", "client.py")
-    git("tag", "-a", version, "-m", f"Release {version}")
+    message = release_message(version, prerelease)
+    git("commit", "-m", message, "--", "client.py")
+    git("tag", "-a", version, "-m", message)
     git("push", "origin", "HEAD", version)
 
 
@@ -100,8 +110,11 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--train", action="store_true", help="first build of a new week: today's ISO year.week")
     mode.add_argument("--rev", action="store_true", help="next build of the current week")
     parser.add_argument("--release", action="store_true", help="also commit client.py, tag it and push")
+    parser.add_argument("--prerelease", action="store_true", help="with --release: a test build, only for clients with update_prereleases = true")
     parser.add_argument("--dry-run", action="store_true", help="print the new version and change nothing")
     args = parser.parse_args(argv)
+    if args.prerelease and not args.release:
+        parser.error("--prerelease only means something together with --release")
 
     try:
         current = read_version()
@@ -114,14 +127,19 @@ def main(argv: list[str] | None = None) -> int:
         write_version(value)
         print(value)
         if args.release:
-            release(value)
-            print(f"Pushed tag {value}: GitHub is building it as a pre-release.")
+            release(value, prerelease=args.prerelease)
+            if args.prerelease:
+                print(f"Pushed tag {value}. GitHub builds it as a pre-release: only clients with update_prereleases = true take it.")
+            else:
+                print(f"Pushed tag {value}. GitHub builds it as the Latest release: every client updates to it at its next start.")
         return 0
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as error:
-        print(f"{' '.join(error.cmd)} failed:\n{error.stderr or error.stdout}", file=sys.stderr)
+        print(f"\"{' '.join(error.cmd)}\" failed{': ' + error.stderr.strip() if error.stderr else ''}.", file=sys.stderr)
+        if error.cmd[1] == "push":
+            print("The commit and the tag exist here. Run the push again by hand to start the build.", file=sys.stderr)
         return 1
 
 
