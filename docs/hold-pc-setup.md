@@ -22,7 +22,9 @@ on. A name without `G<number>` comes last.
 
 `update_prereleases = true` makes this client also install test builds (pre-releases) by
 itself. Without it the client only follows the release marked Latest. Either way it updates
-only at its start, never during a hold.
+only at its start, never during a hold, and only to a higher version than its own. Versions
+are the year and week of the build, with a number for every further build of that week:
+`2026.51`, `2026.51.1`, `2026.51.2`.
 
 A client without `gamertag` never takes part in holds. After the first connection the
 "Holds" tick box in the controller decides whether the PC is used; `holds` in the file only

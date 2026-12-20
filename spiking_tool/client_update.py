@@ -4,12 +4,17 @@ The client looks for a newer build once, at its start, before it connects to the
 an update never interrupts a hold or a spike. Builds come from the GitHub releases that
 ``.github/workflows/build-client.yml`` publishes:
 
-* By default a client follows the release GitHub marks "Latest" and updates when that
-  release's tag is a higher version than its own ``VERSION``.
-* With ``update_prereleases = true`` in config.toml it follows the newest release of any
-  kind, pre-releases (the test builds) included. Test builds share one ``VERSION``, so there
-  the question is not "is it a higher version" but "is it the build I am running", answered
-  by comparing SHA-256 hashes.
+* By default a client follows the release GitHub marks "Latest".
+* With ``update_prereleases = true`` in config.toml it follows the release with the highest
+  version of all, pre-releases (the test builds) included.
+
+Either way it updates only when that release's version is higher than its own ``VERSION``.
+Versions follow the scheme of Ashen Macros: ``YYYY.WW`` (ISO year and week) for the first
+build of a week and ``YYYY.WW.Rev`` for every build after it, so each build has its own
+number and a test build differs from a rollout only by GitHub's pre-release mark. They are
+compared as numbers (``2026.51.10`` is higher than ``2026.51.9``), and the releases from
+before this scheme (``3.5.2``) are lower than all of them. GitHub's own order of the release
+list is never used: it is not by version (it had ``3.6.0-test9`` before ``3.6.0-test12``).
 
 The download is checked against the size, and the SHA-256 when GitHub gives one, that the
 release lists for ``client.exe``. A small PowerShell script then swaps the exe once the
@@ -27,10 +32,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -144,10 +150,9 @@ class Release:
 
 @dataclass(frozen=True)
 class Attempt:
-    """The last update this PC started: which release, and the hash of the exe it downloaded."""
+    """The last update this PC started."""
 
     tag: str = ""
-    sha256: str = ""
 
 
 def parse_release(raw: Any) -> Optional[Release]:
@@ -168,49 +173,47 @@ def parse_release(raw: Any) -> Optional[Release]:
     return None
 
 
-def newest_release(raw_releases: Any) -> Optional[Release]:
-    """The newest release with a client.exe; GitHub lists releases newest first."""
-    for raw in raw_releases if isinstance(raw_releases, list) else []:
-        release = parse_release(raw)
-        if release is not None:
-            return release
-    return None
+_VERSION = re.compile(r"[vV]?(\d+(?:\.\d+)*)")
+_VERSION_PARTS = 4
 
 
-def _version_key(text: str) -> Optional[tuple[int, ...]]:
-    parts = text.strip().lstrip("vV").split(".")
-    if not all(part.isdigit() for part in parts):
+def version_key(text: str) -> Optional[tuple[int, ...]]:
+    """A version such as 2026.51.3 (or 3.5.2, v2026.51) as numbers that sort; None when it is not one."""
+    match = _VERSION.fullmatch(text.strip())
+    if match is None:
         return None
-    return tuple(int(part) for part in parts)
+    numbers = tuple(int(part) for part in match.group(1).split("."))
+    return numbers + (0,) * (_VERSION_PARTS - len(numbers))
 
 
 def is_newer_version(tag: str, current_version: str) -> Optional[bool]:
-    """Whether a release tag is a higher version than ours; None when either is not a plain version."""
-    online, current = _version_key(tag), _version_key(current_version)
+    """Whether a release tag is a higher version than ours; None when either is not a version."""
+    online, current = version_key(tag), version_key(current_version)
     if online is None or current is None:
         return None
-    width = max(len(online), len(current))
-    return online + (0,) * (width - len(online)) > current + (0,) * (width - len(current))
+    return online > current
 
 
-def decide(release: Release, *, current_version: str, prereleases: bool, own_sha256: Callable[[], str], last: Attempt) -> tuple[bool, str]:
-    """
-    Whether to install ``release``, and why (not). ``own_sha256`` hashes the running exe; it
-    is only called when the answer depends on it.
-    """
-    if not prereleases:
-        newer = is_newer_version(release.tag, current_version)
-        if newer is None:
-            return False, f"cannot compare version {current_version} with release {release.tag}"
-        if not newer:
-            return False, f"up to date ({current_version})"
-    else:
-        running = own_sha256()
-        if (release.sha256 and release.sha256 == running) or (last.tag == release.tag and last.sha256 == running):
-            return False, f"up to date (running build {release.tag})"
-    if last.tag == release.tag and last.sha256 != own_sha256():
+def highest_release(raw_releases: Any) -> Optional[Release]:
+    """The release with the highest version among those with a client.exe, whatever their order."""
+    highest: Optional[Release] = None
+    for raw in raw_releases if isinstance(raw_releases, list) else []:
+        release = parse_release(raw)
+        if release is not None and version_key(release.tag) is not None and (highest is None or is_newer_version(release.tag, highest.tag)):
+            highest = release
+    return highest
+
+
+def decide(release: Release, *, running: str, last: Attempt) -> tuple[bool, str]:
+    """Whether to install ``release`` over the version that is ``running``, and why (not)."""
+    newer = is_newer_version(release.tag, running)
+    if newer is None:
+        return False, f"cannot compare this version ({running}) with release {release.tag}"
+    if not newer:
+        return False, f"up to date (running {running}, the highest release is {release.tag})"
+    if last.tag == release.tag:
         return False, f"the update to {release.tag} did not work last time, so it is not tried again (see update.log; a newer release is tried normally)"
-    return True, f"updating {current_version} to {release.tag}"
+    return True, f"updating {running} to {release.tag}"
 
 
 def check_download(release: Release, size: int, sha256: str) -> str:
@@ -231,26 +234,18 @@ def _updater_dir() -> str:
     return os.path.join(os.environ["LOCALAPPDATA"], "SpikingTool", "updater")
 
 
-def file_sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def read_attempt(path: str) -> Attempt:
     try:
         with open(path, encoding="utf-8") as handle:
             raw = json.load(handle)
-        return Attempt(tag=str(raw.get("tag") or ""), sha256=str(raw.get("sha256") or ""))
+        return Attempt(tag=str(raw.get("tag") or ""))
     except (OSError, ValueError, AttributeError):
         return Attempt()
 
 
 def write_attempt(path: str, attempt: Attempt) -> None:
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"tag": attempt.tag, "sha256": attempt.sha256}, handle)
+        json.dump({"tag": attempt.tag}, handle)
 
 
 def report_last_update(updater_dir: str) -> None:
@@ -275,9 +270,9 @@ def fetch_release(prereleases: bool) -> Optional[Release]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": GITHUB_USER_AGENT}
     try:
         if prereleases:
-            response = requests.get(GITHUB_RELEASES, params={"per_page": 20}, headers=headers, timeout=20)
+            response = requests.get(GITHUB_RELEASES, params={"per_page": 100}, headers=headers, timeout=20)
             response.raise_for_status()
-            return newest_release(response.json())
+            return highest_release(response.json())
         response = requests.get(f"{GITHUB_RELEASES}/latest", headers=headers, timeout=20)
         if response.status_code == 404:
             return None  # no release is marked Latest yet
@@ -347,9 +342,9 @@ def _launch_swap(updater_dir: str, new_exe: str, current_exe: str) -> None:
     )
 
 
-def maybe_update_client(current_version: str, *, prereleases: bool = False) -> bool:
+def maybe_update_client(running: str, *, prereleases: bool = False) -> bool:
     """
-    Install a newer build when there is one.
+    Install a newer build when there is one. ``running`` is this client's ``VERSION``.
 
     Returns True when the current process should exit so the swap script can replace it.
     """
@@ -366,24 +361,16 @@ def maybe_update_client(current_version: str, *, prereleases: bool = False) -> b
             return False
         current_exe = os.path.abspath(sys.executable)
         attempt_path = os.path.join(updater_dir, "last_update.json")
-        hashes: dict[str, str] = {}
-
-        def own_sha256() -> str:
-            if "own" not in hashes:
-                hashes["own"] = file_sha256(current_exe)
-            return hashes["own"]
-
-        update, why = decide(release, current_version=current_version, prereleases=prereleases, own_sha256=own_sha256, last=read_attempt(attempt_path))
+        update, why = decide(release, running=running, last=read_attempt(attempt_path))
         if not update:
             logger.log(logging.ERROR if "did not work" in why else logging.INFO, "Client update: %s", why)
             return False
 
         logger.info("Client update: %s", why)
         new_exe = os.path.join(updater_dir, EXE_NAME)
-        new_sha256 = download(release, new_exe)
-        if not new_sha256:
+        if not download(release, new_exe):
             return False
-        write_attempt(attempt_path, Attempt(tag=release.tag, sha256=new_sha256))
+        write_attempt(attempt_path, Attempt(tag=release.tag))
         _launch_swap(updater_dir, new_exe, current_exe)
     except OSError as error:
         logger.error("The client update could not be done: %s", error)

@@ -704,57 +704,67 @@ class AudioMuteTests(unittest.TestCase):
 
 
 
-def api_release(tag: str, *, prerelease: bool = True, draft: bool = False, assets=None) -> dict:
+def api_release(tag: str, *, prerelease: bool = True, draft: bool = False, assets=None, published: str = "") -> dict:
     if assets is None:
         assets = [{"name": "client.exe", "browser_download_url": f"https://example.invalid/{tag}/client.exe", "size": 40_000_000, "digest": "sha256:" + "AB" * 32}]
-    return {"tag_name": tag, "prerelease": prerelease, "draft": draft, "assets": assets}
+    return {"tag_name": tag, "prerelease": prerelease, "draft": draft, "assets": assets, "published_at": published}
 
 
 class UpdateTests(unittest.TestCase):
     RUNNING = "11" * 32
     OTHER = "22" * 32
 
-    def decide(self, release: Release, *, prereleases: bool = False, last: Attempt = Attempt(), version: str = "3.6.0"):
-        return client_update.decide(release, current_version=version, prereleases=prereleases, own_sha256=lambda: self.RUNNING, last=last)
+    def decide(self, release: Release, *, running: str = "2026.51.3", last: Attempt = Attempt()):
+        return client_update.decide(release, running=running, last=last)
 
     def test_a_release_is_read_from_the_github_answer(self) -> None:
-        release = client_update.parse_release(api_release("3.6.0-test8"))
-        self.assertEqual(release, Release(tag="3.6.0-test8", url="https://example.invalid/3.6.0-test8/client.exe", size=40_000_000, sha256="ab" * 32, prerelease=True))
-        self.assertIsNone(client_update.parse_release(api_release("3.6.0", draft=True)))
-        self.assertIsNone(client_update.parse_release(api_release("3.6.0", assets=[{"name": "notes.txt", "browser_download_url": "x"}])))
+        release = client_update.parse_release(api_release("2026.51.1"))
+        self.assertEqual(release, Release(tag="2026.51.1", url="https://example.invalid/2026.51.1/client.exe", size=40_000_000, sha256="ab" * 32, prerelease=True))
+        self.assertIsNone(client_update.parse_release(api_release("2026.51", draft=True)))
+        self.assertIsNone(client_update.parse_release(api_release("2026.51", assets=[{"name": "notes.txt", "browser_download_url": "x"}])))
         # An answer without size or digest still gives a release; the download check is then weaker.
-        bare = client_update.parse_release(api_release("3.6.0", assets=[{"name": "Client.exe", "browser_download_url": "u"}]))
+        bare = client_update.parse_release(api_release("2026.51", assets=[{"name": "Client.exe", "browser_download_url": "u"}]))
         self.assertEqual((bare.size, bare.sha256), (0, ""))
 
-    def test_the_newest_release_with_a_client_is_taken(self) -> None:
-        releases = [api_release("3.7.0", draft=True), api_release("3.6.0-test9", assets=[]), api_release("3.6.0-test8"), api_release("3.6.0-test7")]
-        self.assertEqual(client_update.newest_release(releases).tag, "3.6.0-test8")
-        self.assertIsNone(client_update.newest_release({"message": "rate limited"}))
+    def test_versions_are_ordered_as_numbers_not_as_text(self) -> None:
+        in_order = ["3.5.2", "3.6.0", "3.10", "2026.51", "2026.51.2", "2026.51.9", "2026.51.10", "v2026.52", "2027.1"]
+        for older, newer in zip(in_order, in_order[1:]):
+            self.assertTrue(client_update.is_newer_version(newer, older), f"{newer} should be newer than {older}")
+            self.assertFalse(client_update.is_newer_version(older, newer), f"{older} should not be newer than {newer}")
+        self.assertFalse(client_update.is_newer_version("2026.51", "2026.51.0"))
+        self.assertFalse(client_update.is_newer_version("2026.51.4", "2026.51.4"))
+        for not_a_version in ("nightly", "3.6.0-test9", "2026.51.", ""):
+            self.assertIsNone(client_update.is_newer_version(not_a_version, "2026.51"))
 
-    def test_the_default_follows_versions_only(self) -> None:
-        self.assertTrue(self.decide(Release("3.6.1", "u"))[0])
-        self.assertTrue(self.decide(Release("v3.10", "u"), version="3.9.4")[0])
-        self.assertFalse(self.decide(Release("3.6.0", "u"))[0])
-        self.assertFalse(self.decide(Release("3.5.9", "u"))[0])
-        update, why = self.decide(Release("3.6.0-test8", "u"))
+    def test_the_release_with_the_highest_version_is_taken_whatever_the_order(self) -> None:
+        # GitHub's list is not in order of version: this is how 3.6.0-test9 came to stand before test12.
+        releases = [api_release(tag) for tag in ("3.6.0-test9", "3.6.0-test12", "2026.51.9", "2026.51.2", "2026.51.10", "2026.51", "3.5.2")]
+        self.assertEqual(client_update.highest_release(releases).tag, "2026.51.10")
+        # A draft, or a release whose client.exe is not there yet, does not count.
+        unfinished = [api_release("2026.52", draft=True), api_release("2026.51.11", assets=[])]
+        self.assertEqual(client_update.highest_release(unfinished + releases).tag, "2026.51.10")
+        self.assertIsNone(client_update.highest_release([api_release("3.6.0-test9")]))
+        self.assertIsNone(client_update.highest_release({"message": "rate limited"}))
+
+    def test_only_a_higher_version_is_installed(self) -> None:
+        self.assertTrue(self.decide(Release("2026.51.4", "u"))[0])
+        self.assertTrue(self.decide(Release("2026.51.10", "u"))[0])
+        self.assertTrue(self.decide(Release("2026.52", "u"))[0])
+        self.assertTrue(self.decide(Release("2026.51", "u"), running="3.6.0")[0])  # from the old numbers to the new ones
+        self.assertFalse(self.decide(Release("2026.51.3", "u"))[0])
+        # Never back to an older build, which is what happened with 3.6.0-test12 and test9.
+        self.assertFalse(self.decide(Release("2026.51.2", "u"))[0])
+        self.assertFalse(self.decide(Release("3.5.2", "u"))[0])
+        update, why = self.decide(Release("3.6.0-test9", "u"))
         self.assertFalse(update)
         self.assertIn("cannot compare", why)
 
-    def test_with_test_builds_on_the_question_is_whether_this_build_is_running(self) -> None:
-        self.assertFalse(self.decide(Release("3.6.0-test8", "u", sha256=self.RUNNING), prereleases=True)[0])
-        self.assertTrue(self.decide(Release("3.6.0-test8", "u", sha256=self.OTHER), prereleases=True)[0])
-        # Without a hash from GitHub, the note of the last update tells whether this build is the one.
-        self.assertFalse(self.decide(Release("3.6.0-test8", "u"), prereleases=True, last=Attempt("3.6.0-test8", self.RUNNING))[0])
-        self.assertTrue(self.decide(Release("3.6.0-test8", "u"), prereleases=True, last=Attempt("3.6.0-test7", self.RUNNING))[0])
-        self.assertTrue(self.decide(Release("3.6.0-test8", "u"), prereleases=True)[0])
-
     def test_an_update_that_did_not_work_is_not_tried_again_for_the_same_release(self) -> None:
-        failed = Attempt("3.6.1", self.OTHER)  # the exe that was downloaded then is not the one running now
-        for prereleases in (False, True):
-            update, why = self.decide(Release("3.6.1", "u", sha256=self.OTHER), prereleases=prereleases, last=failed)
-            self.assertFalse(update)
-            self.assertIn("did not work last time", why)
-            self.assertTrue(self.decide(Release("3.6.2", "u", sha256="33" * 32), prereleases=prereleases, last=failed)[0])
+        failed = Attempt("2026.51.4")  # it was started, and this PC still runs 2026.51.3
+        update, why = self.decide(Release("2026.51.4", "u"), last=failed)
+        self.assertFalse(update)
+        self.assertIn("did not work last time", why)
+        self.assertTrue(self.decide(Release("2026.51.5", "u"), last=failed)[0])
 
     def test_a_download_is_checked_against_the_release(self) -> None:
         release = Release("3.6.1", "u", size=40_000_000, sha256=self.OTHER)
@@ -768,8 +778,8 @@ class UpdateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "last_update.json")
             self.assertEqual(client_update.read_attempt(path), Attempt())
-            client_update.write_attempt(path, Attempt("3.6.1", self.OTHER))
-            self.assertEqual(client_update.read_attempt(path), Attempt("3.6.1", self.OTHER))
+            client_update.write_attempt(path, Attempt("3.6.1"))
+            self.assertEqual(client_update.read_attempt(path), Attempt("3.6.1"))
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("[not what was written")
             self.assertEqual(client_update.read_attempt(path), Attempt())

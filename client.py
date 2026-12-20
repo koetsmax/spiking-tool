@@ -30,6 +30,8 @@ from spiking_tool.virtual_display import ensure_virtual_display
 from spiking_tool.wake_setup import ensure_wake_on_lan
 from spiking_tool.win_console import disable_quick_edit, hide_console_window
 
+# YYYY.WW for the first build of an ISO week, YYYY.WW.Rev for every build after it. The tag
+# of a build is exactly this value. scripts/bump_version.py sets it.
 VERSION = "3.6.0"
 RECONNECT_DELAY_SECONDS = 3
 # Before the first successful connection (a PC that has just booted may have no network yet).
@@ -312,7 +314,7 @@ async def main():
     _start_tray(config, lifecycle, asyncio.get_running_loop())
     await asyncio.to_thread(_ensure_startup_task, config)
 
-    logger.info("Checking for updates...")
+    logger.info("This is client %s. Checking for updates...", VERSION)
     # ``update_prereleases = true`` in config.toml also takes test builds (pre-releases).
     if maybe_update_client(VERSION, prereleases=config.get("update_prereleases") is True):
         for hook in lifecycle.exit_hooks:
