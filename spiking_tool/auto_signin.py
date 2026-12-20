@@ -7,9 +7,15 @@ example through Remote Desktop.
 
 Windows does this when ``AutoAdminLogon`` is "1" in its Winlogon registry key, with the user
 name there and the password stored as an LSA secret (encrypted, readable by administrators
-only). That is exactly what Sysinternals Autologon sets. The client can do it too, but it
-needs the account's password once: ``windows_password = "..."`` in config.toml. The client
-checks the password with Windows first, stores it, and removes the line from the file again.
+only). That is exactly what Sysinternals Autologon sets. The client does it too:
+
+  - an account without a password (most hold PCs): nothing is needed, the client sees that
+    Windows accepts an empty password and switches automatic sign-in on by itself. Windows
+    wants a ``DefaultPassword`` value to exist even when it is empty, otherwise it switches
+    ``AutoAdminLogon`` off again at the next start;
+  - an account with a password: the client needs it once, as ``windows_password = "..."``
+    in config.toml. It checks the password with Windows first, stores it, and removes the
+    line from the file again.
 
 ``review`` and ``ensure_auto_signin`` are plain Python and tested everywhere; the Windows
 calls live in ``WindowsSignIn`` and are only reached on a hold PC.
@@ -38,6 +44,8 @@ class SignInState:
     user: str = ""
     domain: str = ""
     password_stored: Optional[bool] = None
+    # The registry has a DefaultPassword value (possibly empty): somebody set this up before.
+    registry_password: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,11 +86,32 @@ def ensure_auto_signin(password: str = "", api: Any = None) -> SignInSetup:
         user, domain = api.current_user()
         if not user:
             return SignInSetup(problem="automatic sign-in could not be checked (the Windows user name is unknown)")
-        problem = review(api.read_state(), user)
+        state = api.read_state()
+        problem = review(state, user)
+        account = f"{domain}\\{user}" if domain else user
         if not password:
-            if problem:
-                problem = f"{problem}; {HOW_TO_FIX}"
-            return SignInSetup(problem=problem[:MAX_PROBLEM_LENGTH])
+            if not problem:
+                return SignInSetup()
+            if not api.has_blank_password(user, domain):
+                return SignInSetup(problem=f"{problem}; {HOW_TO_FIX}"[:MAX_PROBLEM_LENGTH])
+            # The account has no password, so there is nothing to ask for.
+            switched_off_again = state.registry_password and not state.enabled and review(SignInState(True, state.user, state.domain, True), user) == ""
+            try:
+                api.enable_without_password(user, domain)
+            except Exception as error:  # pylint: disable=broad-except
+                return SignInSetup(problem=f"automatic sign-in could not be switched on ({type(error).__name__}: {error})"[:MAX_PROBLEM_LENGTH])
+            after = review(api.read_state(), user)
+            if after:
+                return SignInSetup(problem=f"switching on automatic sign-in did not stick: {after}"[:MAX_PROBLEM_LENGTH])
+            changes = (f"this account has no password; Windows now signs in as {account} by itself at every start",)
+            if switched_off_again:
+                # It was set up like this before and Windows undid it: say so instead of
+                # quietly repeating the same change at every start.
+                return SignInSetup(
+                    problem="Windows switched automatic sign-in off again since the last start; it is on once more, but if the PC still waits at the sign-in screen, use Sysinternals Autologon",
+                    changes=changes,
+                )
+            return SignInSetup(changes=changes)
 
         # A password was given: use it even when sign-in looks right (it may have changed).
         rejected = api.check_password(user, domain, password)
@@ -103,7 +132,6 @@ def ensure_auto_signin(password: str = "", api: Any = None) -> SignInSetup:
         after = review(api.read_state(), user)
         if after:
             return SignInSetup(problem=f"switching on automatic sign-in did not stick: {after}"[:MAX_PROBLEM_LENGTH], password_consumed=True)
-        account = f"{domain}\\{user}" if domain else user
         return SignInSetup(changes=(f"Windows now signs in as {account} by itself at every start",), password_consumed=True)
     except Exception as error:  # pylint: disable=broad-except
         return SignInSetup(
@@ -160,7 +188,8 @@ class WindowsSignIn:
             domain = value(key, "DefaultDomainName") or ""
             plain_password = value(key, "DefaultPassword")
         password_stored: Optional[bool]
-        if plain_password:
+        if plain_password is not None:
+            # Present, even when empty: that is how an account without a password is set up.
             password_stored = True
         else:
             try:
@@ -168,27 +197,53 @@ class WindowsSignIn:
             except Exception as error:  # pylint: disable=broad-except
                 logger.debug("Could not look for the stored sign-in password: %s", error)
                 password_stored = None
-        return SignInState(enabled=enabled, user=user, domain=domain, password_stored=password_stored)
+        return SignInState(enabled=enabled, user=user, domain=domain, password_stored=password_stored, registry_password=plain_password is not None)
 
-    def _write_registry(self, user: str, domain: str) -> None:
+    def _write_registry(self, user: str, domain: str, *, empty_password: bool = False) -> None:
         import winreg
 
         with self._open_key(write=True) as key:
             winreg.SetValueEx(key, "DefaultUserName", 0, winreg.REG_SZ, user)
             winreg.SetValueEx(key, "DefaultDomainName", 0, winreg.REG_SZ, domain)
-            winreg.SetValueEx(key, "AutoAdminLogon", 0, winreg.REG_SZ, "1")
-            # A plain-text password here would win over the stored secret, and a count would
-            # switch automatic sign-in off again after that many starts.
-            for stale in ("DefaultPassword", "AutoLogonCount"):
+            # A count would switch automatic sign-in off again after that many starts.
+            stale = ["AutoLogonCount"]
+            if empty_password:
+                # Without any DefaultPassword value Windows sets AutoAdminLogon back to 0.
+                winreg.SetValueEx(key, "DefaultPassword", 0, winreg.REG_SZ, "")
+            else:
+                # A plain-text password here would win over the stored secret.
+                stale.append("DefaultPassword")
+            for name in stale:
                 try:
-                    winreg.DeleteValue(key, stale)
+                    winreg.DeleteValue(key, name)
                 except FileNotFoundError:
                     pass
+            winreg.SetValueEx(key, "AutoAdminLogon", 0, winreg.REG_SZ, "1")
 
     # ------------------------------------------------------- password check
 
+    _ERROR_ACCOUNT_RESTRICTION = 1327
+
+    def has_blank_password(self, user: str, domain: str) -> bool:
+        """True when this account has no password.
+
+        Windows then either accepts the empty password, or answers "account restriction"
+        (1327): right password, but empty ones are only allowed at the PC itself. An account
+        that does have a password answers "wrong password" (1326).
+        """
+        return self._try_logon(user, domain, "") in (0, self._ERROR_ACCOUNT_RESTRICTION)
+
     def check_password(self, user: str, domain: str, password: str) -> str:
         """Empty when Windows accepts the password for a sign-in at the PC, otherwise why not."""
+        import ctypes
+
+        code = self._try_logon(user, domain, password)
+        if code == 0:
+            return ""
+        return f"error {code}: {ctypes.FormatError(code).strip()}"
+
+    def _try_logon(self, user: str, domain: str, password: str) -> int:
+        """Ask Windows whether this password signs the user in: 0, or the Windows error code."""
         import ctypes
         from ctypes import wintypes
 
@@ -200,9 +255,8 @@ class WindowsSignIn:
         token = wintypes.HANDLE()
         if advapi32.LogonUserW(user, domain or ".", password, self._LOGON_INTERACTIVE, self._LOGON_PROVIDER_DEFAULT, ctypes.byref(token)):
             kernel32.CloseHandle(token)
-            return ""
-        code = ctypes.get_last_error()
-        return f"error {code}: {ctypes.FormatError(code).strip()}"
+            return 0
+        return ctypes.get_last_error() or -1
 
     # ------------------------------------------------------------ LSA secret
 
@@ -303,3 +357,7 @@ class WindowsSignIn:
         if self._read_secret() != password:
             raise OSError("the stored sign-in password does not read back correctly")
         self._write_registry(user, domain)
+
+    def enable_without_password(self, user: str, domain: str) -> None:
+        """Switch automatic sign-in on for an account that has no password."""
+        self._write_registry(user, domain, empty_password=True)

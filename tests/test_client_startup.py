@@ -285,6 +285,14 @@ class FakeSignIn:
         self.accepts = accepts
         self.calls: list[str] = []
 
+    def has_blank_password(self, user, domain):
+        self.calls.append("blank?")
+        return self.accepts == ""
+
+    def enable_without_password(self, user, domain):
+        self.calls.append("enable-blank")
+        self.state = auto_signin.SignInState(enabled=True, user=user, domain=domain, password_stored=True, registry_password=True)
+
     def current_user(self):
         return "sot", "HOLD-PC"
 
@@ -317,8 +325,30 @@ class AutoSignInTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual((result.changes, api.calls), ((), []))
 
+    def test_an_account_without_a_password_needs_nothing_from_the_user(self) -> None:
+        api = FakeSignIn(self.OFF, accepts="")
+        result = auto_signin.ensure_auto_signin(api=api)
+        self.assertTrue(result.ok)
+        self.assertEqual(api.calls, ["blank?", "enable-blank"])
+        self.assertIn("has no password", result.changes[0])
+        self.assertFalse(result.password_consumed)
+        # Next start: nothing left to do, and Windows is not asked about the password again.
+        api.calls.clear()
+        self.assertTrue(auto_signin.ensure_auto_signin(api=api).ok)
+        self.assertEqual(api.calls, [])
+
+    def test_windows_undoing_the_passwordless_setup_is_reported(self) -> None:
+        undone = auto_signin.SignInState(enabled=False, user="sot", domain="HOLD-PC", password_stored=True, registry_password=True)
+        api = FakeSignIn(undone, accepts="")
+        result = auto_signin.ensure_auto_signin(api=api)
+        self.assertEqual(api.calls, ["blank?", "enable-blank"])
+        self.assertIn("switched automatic sign-in off again", result.problem)
+        self.assertLessEqual(len(result.problem), auto_signin.MAX_PROBLEM_LENGTH)
+
     def test_off_without_a_password_says_what_to_do(self) -> None:
-        result = auto_signin.ensure_auto_signin(api=FakeSignIn(self.OFF))
+        api = FakeSignIn(self.OFF)
+        result = auto_signin.ensure_auto_signin(api=api)
+        self.assertEqual(api.calls, ["blank?"])
         self.assertIn("windows_password", result.problem)
         self.assertFalse(result.password_consumed)
         self.assertLessEqual(len(result.problem), auto_signin.MAX_PROBLEM_LENGTH)

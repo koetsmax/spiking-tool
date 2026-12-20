@@ -152,10 +152,9 @@ def install_client_logging(level: int = logging.INFO, *, console_output: bool = 
     log_path = _add_file_handler(root, level)
     _add_remote_handler(root)
     if console_output:
-        if not any(
-            isinstance(handler, logging.StreamHandler) and not isinstance(handler, _RemoteLogHandler)
-            for handler in root.handlers
-        ):
+        # A FileHandler is a StreamHandler too, so look for a plain one: without this the
+        # console showed print() output but none of the log lines.
+        if not any(type(handler) is logging.StreamHandler for handler in root.handlers):  # pylint: disable=unidiomatic-typecheck
             stream_handler = logging.StreamHandler()
             stream_handler.setFormatter(logging.Formatter(_LOG_FORMAT))
             root.addHandler(stream_handler)

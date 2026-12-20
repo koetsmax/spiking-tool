@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 ClientState = ClientSessionState
 
 
+# Winding down one part of the client may not hold up the exit for longer than this.
+SHUTDOWN_STEP_SECONDS = 5.0
+
+
 @dataclass
 class ClientLifecycle:
     """How the rest of the client (the tray icon) asks for a clean exit.
@@ -51,6 +55,8 @@ class ClientLifecycle:
 
     request_shutdown: Optional[Callable[[str], Awaitable[None]]] = None
     exit_hooks: list[Callable[[], None]] = field(default_factory=list)
+    # True while a hold is running (ending the client then closes the game first).
+    in_hold: Optional[Callable[[], bool]] = None
     # Filled in on a hold PC: check the screen again and tell the server the result.
     report_display_health: Optional[Callable[[], Awaitable[None]]] = None
 
@@ -234,29 +240,42 @@ def register_client_handlers(
     )
 
     async def shutdown(source: str = "the controller") -> None:
-        client_log(f"Shutdown requested from {source}", "INFO")
-        if in_hold():
-            # Do not leave the account on someone's ship when the client is killed mid-hold.
-            client_log("[Hold] Client killed during a hold — closing the game", "WARNING")
-            try:
-                await hold_runner.abort_for_shutdown()
-                await asyncio.wait_for(automation.close_game(), 45.0)
-            except Exception:
-                logger.exception("Closing the game for shutdown failed")
-        automation.stop = True
-        await periodic_checks.stop()
-        await anti_afk_manager.stop()
-        connection.stop()
-        if lifecycle is not None:
-            for hook in lifecycle.exit_hooks:
+        """End the client. Whatever goes wrong while winding down, the process still ends."""
+        try:
+            client_log(f"Shutdown requested from {source}", "INFO")
+            if in_hold():
+                # Do not leave the account on someone's ship when the client is killed mid-hold.
+                client_log("[Hold] Client killed during a hold — closing the game", "WARNING")
                 try:
-                    hook()
-                except Exception:  # pylint: disable=broad-except
-                    logger.exception("Exit hook failed")
-        os._exit(0)
+                    await hold_runner.abort_for_shutdown()
+                    await asyncio.wait_for(automation.close_game(), 45.0)
+                except Exception:
+                    logger.exception("Closing the game for shutdown failed")
+            automation.stop = True
+            for name, step in (("periodic checks", periodic_checks.stop), ("anti-AFK", anti_afk_manager.stop)):
+                try:
+                    await asyncio.wait_for(step(), SHUTDOWN_STEP_SECONDS)
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.warning("Stopping %s for shutdown failed (%s: %s)", name, type(error).__name__, error)
+            connection.stop()
+        except BaseException:  # pylint: disable=broad-except
+            logger.exception("Shutdown did not go cleanly; ending the client anyway")
+        finally:
+            if lifecycle is not None:
+                for hook in lifecycle.exit_hooks:
+                    try:
+                        hook()
+                    except Exception:  # pylint: disable=broad-except
+                        logger.exception("Exit hook failed")
+            try:
+                logging.shutdown()  # write out the last log lines
+            except Exception:  # pylint: disable=broad-except
+                pass
+            os._exit(0)
 
     if lifecycle is not None:
         lifecycle.request_shutdown = shutdown
+        lifecycle.in_hold = in_hold
         lifecycle.report_display_health = report_display_health
 
     @sio.event()

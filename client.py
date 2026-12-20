@@ -34,9 +34,10 @@ RECONNECT_DELAY_SECONDS = 3
 STARTUP_RETRY_DELAY_SECONDS = 10
 IP_DATABASE_URL = "https://ipdb.ashen.info"
 IP_DATABASE_MAX_AGE_SECONDS = 86400
-# Quit in the tray menu closes the game first when a hold is running; if that hangs, the
-# client still ends after this long.
-TRAY_QUIT_FORCE_SECONDS = 75
+# Quit in the tray menu ends the client. If winding down hangs, the client still ends after
+# this long: quickly when idle, later during a hold, because the game is closed first.
+TRAY_QUIT_SECONDS = 8
+TRAY_QUIT_HOLD_SECONDS = 75
 logger = logging.getLogger(__name__)
 
 
@@ -142,16 +143,39 @@ def _forget_windows_password(config) -> None:
 def _start_tray(config, lifecycle: ClientLifecycle, loop: asyncio.AbstractEventLoop) -> None:
     """Tray icon with Quit, so a client that runs without a window can be stopped by hand."""
 
+    def end_now(reason: str) -> None:
+        # Writing the log line can itself hang (a console that is paused by a text
+        # selection), so the exit below does not depend on it.
+        last_resort = threading.Timer(2.0, os._exit, args=(0,))
+        last_resort.daemon = True
+        last_resort.start()
+        logger.warning("Quit: %s; ending the client now", reason)
+        tray.stop()
+        try:
+            logging.shutdown()
+        except Exception:  # pylint: disable=broad-except
+            pass
+        os._exit(0)
+
     def quit_client() -> None:
         logger.info("Quit chosen in the tray menu")
         if lifecycle.request_shutdown is None:
             # Still starting up (update check, database download): nothing to wind down yet.
-            tray.stop()
-            os._exit(0)
-        force = threading.Timer(TRAY_QUIT_FORCE_SECONDS, lambda: os._exit(0))
+            end_now("the client was still starting")
+        try:
+            in_hold = lifecycle.in_hold is not None and lifecycle.in_hold()
+        except Exception:  # pylint: disable=broad-except
+            in_hold = False
+        # Started first, so the client ends even when the steps below fail or never run
+        # (for example while the main loop is stuck).
+        seconds = TRAY_QUIT_HOLD_SECONDS if in_hold else TRAY_QUIT_SECONDS
+        force = threading.Timer(seconds, end_now, args=(f"winding down took longer than {seconds} seconds",))
         force.daemon = True
         force.start()
-        asyncio.run_coroutine_threadsafe(lifecycle.request_shutdown("the tray menu"), loop)
+        try:
+            asyncio.run_coroutine_threadsafe(lifecycle.request_shutdown("the tray menu"), loop)
+        except Exception as error:  # pylint: disable=broad-except
+            end_now(f"the shutdown could not be started ({type(error).__name__}: {error})")
 
     tray = TrayIcon(
         f"Spiking Tool client {VERSION} ({config['name']})",

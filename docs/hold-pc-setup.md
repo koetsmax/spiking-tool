@@ -32,20 +32,26 @@ sets the starting value.
    runs from source through `run_client_admin.bat`.)
 2. Automatic sign-in. Without it the PC stops at the sign-in screen after a wake and the
    client only starts once somebody signs in, for example through Remote Desktop. The
-   client checks this at every start and shows "Not ready to run unattended: Windows does
-   not sign in by itself" in the controller's Holds tab. To let the client switch it on,
-   add one line to `config.toml` and restart the client:
+   client checks this at every start.
 
-   ```toml
-   windows_password = "the password of this Windows account"
-   ```
+   - A Windows account without a password: nothing to do. The client sees that the account
+     has no password and switches automatic sign-in on itself. The log says
+     `Automatic sign-in: this account has no password; Windows now signs in as ... by
+     itself at every start`.
+   - A Windows account with a password: the Holds tab shows "Not ready to run unattended:
+     Windows does not sign in by itself". Add one line to `config.toml` and restart the
+     client:
 
-   The client checks the password with Windows, stores it the way Sysinternals Autologon
-   does (encrypted, as an LSA secret) and removes the line from `config.toml` again; a
-   password Windows does not accept is removed too and never stored. The log says
-   `Automatic sign-in: Windows now signs in as ... by itself at every start`. If Windows
-   refuses (this can happen with a Microsoft account instead of a local one), run
-   Sysinternals **Autologon** once instead.
+     ```toml
+     windows_password = "the password of this Windows account"
+     ```
+
+     The client checks the password with Windows, stores it the way Sysinternals Autologon
+     does (encrypted, as an LSA secret) and removes the line from `config.toml` again; a
+     password Windows does not accept is removed too and never stored.
+
+   If the PC still waits at the sign-in screen afterwards (this can happen with a Microsoft
+   account instead of a local one), run Sysinternals **Autologon** once instead.
 3. `.\scripts\hold_pc_settings.ps1` switches off sleep, hibernate, Fast Startup, the screensaver
    and display power-off, and turns on Wake on Magic Packet on the wired adapter.
 
