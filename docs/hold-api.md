@@ -40,10 +40,15 @@ you: hold_request  ──►  booting  ──►  ready_for_invite  ──►  j
 ```
 
 1. You send `hold_request`. The reply tells you straight away whether it was accepted.
-2. **`booting`** – a PC is being started (it may first be woken from power-off) and the game is
-   launched. If that PC fails, another one is tried automatically; `attempt` counts up.
+2. **`booting`** – a PC is being started and the game is launched. The PC may first be woken
+   from power-off, and one that only just shut down is given a minute before it is woken; the
+   `message` says which. If that PC fails, another one is tried automatically; `attempt`
+   counts up.
 3. **`ready_for_invite`** – the game is on the main menu. The update carries the **`gamertag`**
-   to invite. Invite that account to the ship before `invite_deadline_at`.
+   to invite. Invite that account to the crew before `invite_deadline_at`. The account accepts
+   the invite by itself, usually within 15 seconds of it showing up. It only recognises a crew
+   invite into **High Seas**; any other invite is left unanswered and the hold fails with
+   `invite_timeout`.
 4. **`joining`** – the invite was accepted and the client is loading onto the ship.
 5. **`holding`** – the client is on the ship with anti-AFK running. It stays there until you
    send `hold_release`. There is no maximum hold time.
@@ -130,7 +135,7 @@ Sent on every change of a hold of yours.
 | `slot` | always | Opaque label of the PC working on the hold. It changes when a retry moves to another PC. |
 | `boot_deadline_at` | `booting` | If no gamertag has been sent by then, the hold fails with `boot_failed`. |
 | `gamertag` | from `ready_for_invite` | The account to invite. |
-| `invite_deadline_at` | `ready_for_invite` | The invite must have arrived by then. |
+| `invite_deadline_at` | `ready_for_invite` | The invite must have arrived and been accepted by then, so send it at least half a minute earlier. |
 | `reason` | `done`, `failed` | Why it ended, see below. |
 
 | `state` | `reason` | Meaning |
@@ -138,7 +143,7 @@ Sent on every change of a hold of yours.
 | `done` | `released` | You released it. |
 | `done` | `released_by_operator` | Our staff ended a running hold. |
 | `failed` | `boot_failed` | No PC got the game to the main menu (after retries, or the deadline passed). |
-| `failed` | `invite_timeout` | No invite arrived in time. |
+| `failed` | `invite_timeout` | No invite arrived in time, or it was not one the account accepts (see `ready_for_invite`). |
 | `failed` | `beard_error` | The game showed an error while joining. |
 | `failed` | `join_timeout` | The invite was accepted but the client never finished loading. |
 | `failed` | `afk_error` | Anti-AFK could not keep the client on the ship. |
@@ -151,7 +156,7 @@ Defaults; these might be tuned after testing.
 
 | What | Limit |
 |---|---|
-| One boot attempt | up to 4 minutes to wake a PC, then 5 minutes to reach the main menu |
+| One boot attempt | up to 4 minutes to wake a PC (after up to 1 minute of waiting when it only just shut down), then 5 minutes to reach the main menu |
 | Boot attempts | 3, each on a different PC |
 | Request to gamertag, in total | 20 minutes |
 | Invite window after `ready_for_invite` | 5 minutes |

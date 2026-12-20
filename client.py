@@ -299,7 +299,8 @@ async def main():
     await asyncio.to_thread(_ensure_startup_task, config)
 
     logger.info("Checking for updates...")
-    if maybe_update_client(VERSION):
+    # ``update_prereleases = true`` in config.toml also takes test builds (pre-releases).
+    if maybe_update_client(VERSION, prereleases=config.get("update_prereleases") is True):
         for hook in lifecycle.exit_hooks:
             hook()
         sys.exit(0)

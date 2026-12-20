@@ -20,6 +20,10 @@ The server gives a hold to the newest PC generation first, and reads the generat
 `name`: `G6-SOT1` goes before `G4-SOT1`, also when the G6 has to be woken while a G4 is already
 on. A name without `G<number>` comes last.
 
+`update_prereleases = true` makes this client also install test builds (pre-releases) by
+itself. Without it the client only follows the release marked Latest. Either way it updates
+only at its start, never during a hold.
+
 A client without `gamertag` never takes part in holds. After the first connection the
 "Holds" tick box in the controller decides whether the PC is used; `holds` in the file only
 sets the starting value.

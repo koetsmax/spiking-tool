@@ -9,7 +9,6 @@ ROOT = SPECPATH
 
 datas = [
     (os.path.join(ROOT, 'afk', 'v2', 'anti-afk-v2.exe'), 'anti-afk-v2.exe'),
-    (os.path.join(ROOT, 'update.ps1'), 'update.ps1'),
 ]
 
 a = Analysis(

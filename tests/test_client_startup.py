@@ -1,12 +1,15 @@
 """Client start-up pieces that are plain Python: the startup task, the Wake-on-LAN verdict,
-automatic sign-in, the Remote Desktop hand-back, the virtual display and the audio mute."""
+automatic sign-in, the Remote Desktop hand-back, the virtual display, the audio mute and the updater's decisions."""
 
 from __future__ import annotations
 
 import contextlib
+import os
+import tempfile
 import unittest
 
-from spiking_tool import audio_mute, auto_signin, console_session, startup_task, virtual_display, wake_setup
+from spiking_tool import audio_mute, auto_signin, client_update, console_session, startup_task, virtual_display, wake_setup
+from spiking_tool.client_update import Attempt, Release
 from spiking_tool.virtual_display import Screen
 
 EXE = r"C:\SpikingTool\client.exe"
@@ -698,6 +701,89 @@ class AudioMuteTests(unittest.TestCase):
     def test_interface_ids_are_laid_out_the_windows_way(self) -> None:
         guid = audio_mute._guid("5CDF2C82-841E-4546-9722-0CF74078229A")
         self.assertEqual((guid.Data1, guid.Data2, guid.Data3, bytes(guid.Data4).hex()), (0x5CDF2C82, 0x841E, 0x4546, "97220cf74078229a"))
+
+
+
+def api_release(tag: str, *, prerelease: bool = True, draft: bool = False, assets=None) -> dict:
+    if assets is None:
+        assets = [{"name": "client.exe", "browser_download_url": f"https://example.invalid/{tag}/client.exe", "size": 40_000_000, "digest": "sha256:" + "AB" * 32}]
+    return {"tag_name": tag, "prerelease": prerelease, "draft": draft, "assets": assets}
+
+
+class UpdateTests(unittest.TestCase):
+    RUNNING = "11" * 32
+    OTHER = "22" * 32
+
+    def decide(self, release: Release, *, prereleases: bool = False, last: Attempt = Attempt(), version: str = "3.6.0"):
+        return client_update.decide(release, current_version=version, prereleases=prereleases, own_sha256=lambda: self.RUNNING, last=last)
+
+    def test_a_release_is_read_from_the_github_answer(self) -> None:
+        release = client_update.parse_release(api_release("3.6.0-test8"))
+        self.assertEqual(release, Release(tag="3.6.0-test8", url="https://example.invalid/3.6.0-test8/client.exe", size=40_000_000, sha256="ab" * 32, prerelease=True))
+        self.assertIsNone(client_update.parse_release(api_release("3.6.0", draft=True)))
+        self.assertIsNone(client_update.parse_release(api_release("3.6.0", assets=[{"name": "notes.txt", "browser_download_url": "x"}])))
+        # An answer without size or digest still gives a release; the download check is then weaker.
+        bare = client_update.parse_release(api_release("3.6.0", assets=[{"name": "Client.exe", "browser_download_url": "u"}]))
+        self.assertEqual((bare.size, bare.sha256), (0, ""))
+
+    def test_the_newest_release_with_a_client_is_taken(self) -> None:
+        releases = [api_release("3.7.0", draft=True), api_release("3.6.0-test9", assets=[]), api_release("3.6.0-test8"), api_release("3.6.0-test7")]
+        self.assertEqual(client_update.newest_release(releases).tag, "3.6.0-test8")
+        self.assertIsNone(client_update.newest_release({"message": "rate limited"}))
+
+    def test_the_default_follows_versions_only(self) -> None:
+        self.assertTrue(self.decide(Release("3.6.1", "u"))[0])
+        self.assertTrue(self.decide(Release("v3.10", "u"), version="3.9.4")[0])
+        self.assertFalse(self.decide(Release("3.6.0", "u"))[0])
+        self.assertFalse(self.decide(Release("3.5.9", "u"))[0])
+        update, why = self.decide(Release("3.6.0-test8", "u"))
+        self.assertFalse(update)
+        self.assertIn("cannot compare", why)
+
+    def test_with_test_builds_on_the_question_is_whether_this_build_is_running(self) -> None:
+        self.assertFalse(self.decide(Release("3.6.0-test8", "u", sha256=self.RUNNING), prereleases=True)[0])
+        self.assertTrue(self.decide(Release("3.6.0-test8", "u", sha256=self.OTHER), prereleases=True)[0])
+        # Without a hash from GitHub, the note of the last update tells whether this build is the one.
+        self.assertFalse(self.decide(Release("3.6.0-test8", "u"), prereleases=True, last=Attempt("3.6.0-test8", self.RUNNING))[0])
+        self.assertTrue(self.decide(Release("3.6.0-test8", "u"), prereleases=True, last=Attempt("3.6.0-test7", self.RUNNING))[0])
+        self.assertTrue(self.decide(Release("3.6.0-test8", "u"), prereleases=True)[0])
+
+    def test_an_update_that_did_not_work_is_not_tried_again_for_the_same_release(self) -> None:
+        failed = Attempt("3.6.1", self.OTHER)  # the exe that was downloaded then is not the one running now
+        for prereleases in (False, True):
+            update, why = self.decide(Release("3.6.1", "u", sha256=self.OTHER), prereleases=prereleases, last=failed)
+            self.assertFalse(update)
+            self.assertIn("did not work last time", why)
+            self.assertTrue(self.decide(Release("3.6.2", "u", sha256="33" * 32), prereleases=prereleases, last=failed)[0])
+
+    def test_a_download_is_checked_against_the_release(self) -> None:
+        release = Release("3.6.1", "u", size=40_000_000, sha256=self.OTHER)
+        self.assertEqual(client_update.check_download(release, 40_000_000, self.OTHER), "")
+        self.assertIn("bytes", client_update.check_download(release, 39_999_999, self.OTHER))
+        self.assertIn("SHA-256", client_update.check_download(release, 40_000_000, self.RUNNING))
+        self.assertIn("only", client_update.check_download(Release("3.6.1", "u"), 1_000, self.OTHER))
+        self.assertEqual(client_update.check_download(Release("3.6.1", "u"), 40_000_000, self.OTHER), "")
+
+    def test_the_note_of_the_last_update_survives_a_broken_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "last_update.json")
+            self.assertEqual(client_update.read_attempt(path), Attempt())
+            client_update.write_attempt(path, Attempt("3.6.1", self.OTHER))
+            self.assertEqual(client_update.read_attempt(path), Attempt("3.6.1", self.OTHER))
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("[not what was written")
+            self.assertEqual(client_update.read_attempt(path), Attempt())
+
+    def test_what_the_swap_did_reaches_the_client_log_once(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "update.log"), "w", encoding="utf-8-sig") as handle:
+                handle.write("2026-12-20 19:00:00 Updating C:\\SpikingTool\\client.exe\n2026-12-20 19:00:05 The update failed, the old client stays: access denied\n")
+            with self.assertLogs("spiking_tool.client_update", level="INFO") as logged:
+                client_update.report_last_update(folder)
+            self.assertEqual([record.levelname for record in logged.records], ["INFO", "ERROR"])
+            self.assertIn("access denied", logged.records[1].getMessage())
+            client_update.report_last_update(folder)  # nothing left to report
+            self.assertFalse(os.path.exists(os.path.join(folder, "update.log")))
 
 
 if __name__ == "__main__":
