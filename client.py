@@ -17,6 +17,7 @@ import logging
 import sot
 from client_handlers import ClientLifecycle, ClientSessionState, register_client_handlers
 from spiking_tool import startup_task
+from spiking_tool.audio_mute import mute_outputs
 from spiking_tool.auto_signin import ensure_auto_signin
 from spiking_tool.client_update import maybe_update_client
 from spiking_tool.client_logging import client_logs_dir, install_client_logging
@@ -405,18 +406,37 @@ async def main():
         else:
             logger.error("Display check failed: %s", display["problem"])
 
+    def mute_audio() -> None:
+        """Nobody listens to a hold PC, so every audio output is kept muted (unless switched off)."""
+        if config.get("mute_audio") is False:
+            return
+        result = mute_outputs()
+        if result.muted:
+            logger.info("Sound: muted %s audio output(s), so this PC stays silent", result.muted)
+        for problem in result.errors:
+            logger.warning("Sound: this PC's audio could not be muted: %s", problem)
+
+    def before_hold() -> None:
+        mute_audio()
+        prepare_display()
+
     async def after_console_restore() -> None:
         """The desktop came back from Remote Desktop to this PC's own screen: look at it again."""
-        await asyncio.sleep(3)  # Windows needs a moment to bring the screen up
+        # This PC's own audio outputs are back with it. Mute them at once, and once more
+        # after Windows has had a moment to bring the screen and its devices up.
+        await asyncio.to_thread(mute_audio)
+        await asyncio.sleep(3)
+        await asyncio.to_thread(mute_audio)
         await asyncio.to_thread(prepare_display)
         if lifecycle.report_display_health is not None:
             await lifecycle.report_display_health()
 
     if gamertag:
         await asyncio.to_thread(prepare_auto_signin)
+        await asyncio.to_thread(mute_audio)
         await asyncio.to_thread(prepare_display)
-        # Every hold starts by looking at the display again, with the game still closed.
-        lifecycle.prepare_display = prepare_display
+        # Every hold starts by muting again and looking at the display, with the game still closed.
+        lifecycle.prepare_display = before_hold
         if config.get("keep_console_session") is not False:
             loop = asyncio.get_running_loop()
             keeper = ConsoleSessionKeeper(on_restored=lambda: asyncio.run_coroutine_threadsafe(after_console_restore(), loop))

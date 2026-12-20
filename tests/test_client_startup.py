@@ -1,11 +1,12 @@
 """Client start-up pieces that are plain Python: the startup task, the Wake-on-LAN verdict,
-automatic sign-in, the Remote Desktop hand-back and the virtual display."""
+automatic sign-in, the Remote Desktop hand-back, the virtual display and the audio mute."""
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 
-from spiking_tool import auto_signin, console_session, startup_task, virtual_display, wake_setup
+from spiking_tool import audio_mute, auto_signin, console_session, startup_task, virtual_display, wake_setup
 from spiking_tool.virtual_display import Screen
 
 EXE = r"C:\SpikingTool\client.exe"
@@ -647,6 +648,56 @@ class VirtualDisplayTests(unittest.TestCase):
         self.assertTrue(VIRTUAL.is_virtual)
         self.assertTrue(Screen(device="d", adapter="Something", monitor_id=r"MONITOR\MTT1337\{x}").is_virtual)
         self.assertFalse(REAL.is_virtual)
+
+
+
+class FakeOutput:
+    def __init__(self, muted: bool = False, error: str = "") -> None:
+        self.muted = muted
+        self.error = error
+
+    def is_muted(self) -> bool:
+        if self.error:
+            raise OSError(self.error)
+        return self.muted
+
+    def mute(self) -> None:
+        self.muted = True
+
+
+class AudioMuteTests(unittest.TestCase):
+    def mute(self, outputs):
+        return audio_mute.mute_outputs(lambda: contextlib.nullcontext(outputs))
+
+    def test_every_audible_output_is_muted(self) -> None:
+        outputs = [FakeOutput(), FakeOutput(muted=True), FakeOutput()]
+        result = self.mute(outputs)
+        self.assertEqual((result.total, result.muted, result.errors), (3, 2, []))
+        self.assertTrue(all(output.muted for output in outputs))
+        again = self.mute(outputs)
+        self.assertEqual((again.total, again.muted), (3, 0))
+        self.assertTrue(again.ok)
+
+    def test_one_broken_output_does_not_keep_the_others_audible(self) -> None:
+        outputs = [FakeOutput(error="Reading the mute of an audio output failed (0x80070005)"), FakeOutput()]
+        result = self.mute(outputs)
+        self.assertEqual((result.total, result.muted), (2, 1))
+        self.assertEqual(result.errors, ["Reading the mute of an audio output failed (0x80070005)"])
+        self.assertTrue(outputs[1].muted)
+
+    def test_failing_to_reach_windows_audio_is_reported_not_raised(self) -> None:
+        @contextlib.contextmanager
+        def broken():
+            raise OSError("The Windows audio devices could not be opened (0x80040154)")
+            yield []  # pylint: disable=unreachable
+
+        result = audio_mute.mute_outputs(broken)
+        self.assertFalse(result.ok)
+        self.assertIn("could not be opened", result.errors[0])
+
+    def test_interface_ids_are_laid_out_the_windows_way(self) -> None:
+        guid = audio_mute._guid("5CDF2C82-841E-4546-9722-0CF74078229A")
+        self.assertEqual((guid.Data1, guid.Data2, guid.Data3, bytes(guid.Data4).hex()), (0x5CDF2C82, 0x841E, 0x4546, "97220cf74078229a"))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ Add to `config.toml` beside the client (existing `name` and `url` stay as they a
 gamertag = "TheAccountsGamertag"   # exactly as other players invite it; makes this a hold PC
 holds = true                        # allow holds from the first connection
 client_key = "..."                  # the server's CLIENT_KEY, once the server has one
-invite_accept = "manual"            # see step 6
 ```
 
 A client without `gamertag` never takes part in holds. After the first connection the
@@ -160,29 +159,32 @@ Reboot the PC and leave it alone. Within a couple of minutes it should show as *
 controller's Holds tab. If it does not, the client log (`Desktop\logs` for the packaged client)
 says how far it got.
 
-## 6. Accepting invites (needs testing first)
+## 6. Accepting invites
 
-The one step that could not be worked out away from a real PC is how the client accepts an
-incoming invite. Until a route is confirmed, `invite_accept = "manual"` means a person accepts
-the invite on the PC; everything else in a hold is automatic, so a whole hold can already be
-tested that way.
+The client accepts the invite by itself. While a hold waits for its invite, the client looks
+in the game window for the words "has invited you to join their crew in High Seas." and
+presses Enter when they are there. Nothing is pressed while they are not on screen. The log
+then says `The invite is on screen, pressing Enter to accept it`.
 
-To find an automatic route, on a hold PC with the game on the main menu:
+The picture it looks for is built into the client. If a game update changes how the invite
+looks, save a new crop as `img\accept_invite.png` beside the client and that one is used
+instead. Take it from the game at 800x600 and leave the inviting player's name out.
 
-```
-python tools/manual/test_accept_invite.py guide
-python tools/manual/test_accept_invite.py "keys: win+g, wait 2, enter"
-```
+`invite_accept = "manual"` in `config.toml` switches this off: then a person presses Enter on
+the hold PC, for example through Remote Desktop (section 2).
 
-- `guide` holds the Xbox button of a virtual controller, which is how a controller accepts the
-  Windows invite pop-up. It needs the ViGEmBus driver.
-- `keys: ...` replays any sequence of keys, waits and clicks you find that works.
-
-Put the working value in `config.toml` as `invite_accept`. Also check the hold accounts'
-Xbox privacy settings allow invites from people who are not friends.
+Also check the hold accounts' Xbox privacy settings allow invites from people who are not
+friends.
 
 ## 7. Optional: recognise more join errors
 
 While joining, the client recognises the "connection lost" screen. To recognise other error
 screens too, save a crop of the error dialog's Continue button, taken at 800x600, as
 `img\error_continue.png`.
+
+## 8. Sound
+
+A hold PC is kept silent: the client mutes every audio output Windows has in use, at its
+start, before each hold, and whenever the desktop comes back from Remote Desktop to the PC
+itself (that is when the PC's own speaker returns). Inside a Remote Desktop session this mutes
+the sound of that session too. `mute_audio = false` in `config.toml` switches it off.

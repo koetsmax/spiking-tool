@@ -188,7 +188,7 @@ def register_client_handlers(
             connection=connection,
             anti_afk=anti_afk_manager,
             session_load=session_load,
-            acceptor=InviteAcceptor(invite_accept, log=client_log),
+            acceptor=InviteAcceptor(invite_accept, log=client_log, screen=automation.screen),
             remembered_portspike=lambda: state.portspike,
             log=client_log,
             before_display_check=lambda: lifecycle.prepare_display() if lifecycle is not None and lifecycle.prepare_display is not None else None,

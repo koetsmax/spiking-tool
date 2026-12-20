@@ -90,16 +90,21 @@ class LoggingTab(QWidget):
 
     def append_log(self, client_name: str, message: str) -> None:
         if client_name == self._selected_client:
-            self.log_view.append(message)
+            # New lines never move the view: the reader scrolls down for them.
             scrollbar = self.log_view.verticalScrollBar()
-            scrollbar.setValue(scrollbar.maximum())
+            position = scrollbar.value()
+            self.log_view.append(message)
+            scrollbar.setValue(position)
 
     def _on_client_selected(self, client_name: str) -> None:
         if client_name:
             self._show_logs_for(client_name)
 
     def _show_logs_for(self, client_name: str) -> None:
+        # Opening another client's log shows its newest lines. A refresh of the log that is
+        # already open (the client list changed) leaves the view where the reader put it.
+        scrollbar = self.log_view.verticalScrollBar()
+        position = scrollbar.value() if client_name == self._selected_client else None
         self._selected_client = client_name
         self.log_view.setPlainText("\n".join(self._log_store.get_lines(client_name)))
-        scrollbar = self.log_view.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        scrollbar.setValue(scrollbar.maximum() if position is None else position)

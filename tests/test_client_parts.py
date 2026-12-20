@@ -6,6 +6,7 @@ import importlib.util
 import os
 import socket
 import sys
+import tempfile
 import unittest
 from collections import namedtuple
 
@@ -89,38 +90,100 @@ class WakeIdentityTests(unittest.TestCase):
 
 
 class InviteRouteTests(unittest.TestCase):
-    def test_default_is_manual(self) -> None:
-        self.assertEqual(invite_accept.parse_method(None), ("manual", []))
-        self.assertEqual(invite_accept.parse_method("  "), ("manual", []))
-        self.assertEqual(invite_accept.parse_method("Guide"), ("guide", []))
+    def test_default_is_automatic(self) -> None:
+        self.assertEqual(invite_accept.parse_method(None), "auto")
+        self.assertEqual(invite_accept.parse_method("  "), "auto")
+        self.assertEqual(invite_accept.parse_method("Manual"), "manual")
 
-    def test_key_sequence(self) -> None:
-        method, steps = invite_accept.parse_method("keys: Win+G, wait 2, hold enter 1.5, click 1800 1000, tab,")
-        self.assertEqual(method, "keys")
-        self.assertEqual(
-            [(step.kind, step.key, step.seconds, step.x, step.y) for step in steps],
-            [("press", "win+g", 0.0, 0, 0), ("wait", "", 2.0, 0, 0), ("hold", "enter", 1.5, 0, 0), ("click", "", 0.0, 1800, 1000), ("press", "tab", 0.0, 0, 0)],
-        )
-
-    def test_bad_settings_are_rejected_with_the_offending_part(self) -> None:
-        for setting in ("telepathy", "keys:", "keys: wait", "keys: wait forever", "keys: wait 900", "keys: hold enter", "keys: click 5", "keys: press this now"):
+    def test_unknown_and_removed_routes_fall_back_to_manual(self) -> None:
+        for setting in ("telepathy", "guide", "keys: enter"):
             with self.assertRaises(ValueError, msg=setting):
                 invite_accept.parse_method(setting)
+            logged: list[tuple[str, str]] = []
+            acceptor = invite_accept.InviteAcceptor(setting, log=lambda message, level: logged.append((message, level)))
+            self.assertEqual(acceptor.method, "manual")
+            self.assertEqual(logged[0][1], "ERROR")
+            self.assertIn(setting, logged[0][0])
 
-    def test_acceptor_falls_back_to_manual_on_a_bad_setting(self) -> None:
-        logged: list[tuple[str, str]] = []
-        acceptor = invite_accept.InviteAcceptor("keys: wait forever", log=lambda message, level: logged.append((message, level)))
-        self.assertEqual(acceptor.method, "manual")
-        self.assertEqual(logged[0][1], "ERROR")
-        self.assertIn("wait forever", logged[0][0])
+    def test_the_built_in_template_ships_with_the_code(self) -> None:
+        self.assertTrue(os.path.isfile(invite_accept.BUILT_IN_INVITE_IMAGE))
+        with open(os.path.join(ROOT, "client.spec"), encoding="utf-8") as spec:
+            self.assertIn("'sot', 'templates', 'accept_invite.png'", spec.read())
+
+    def test_a_template_in_img_replaces_the_built_in_one(self) -> None:
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                self.assertEqual(invite_accept.invite_image_path(), invite_accept.BUILT_IN_INVITE_IMAGE)
+                os.mkdir("img")
+                with open(invite_accept.INVITE_IMAGE, "wb") as image:
+                    image.write(b"png")
+                self.assertEqual(invite_accept.invite_image_path(), invite_accept.INVITE_IMAGE)
+            finally:
+                os.chdir(here)
 
 
-class ManualAcceptorTests(unittest.IsolatedAsyncioTestCase):
+class FakeScreen:
+    def __init__(self, visible: bool = False) -> None:
+        self.visible = visible
+        self.looked_for: list[str] = []
+
+    def screen_visible(self, image_path: str) -> bool:
+        self.looked_for.append(image_path)
+        return self.visible
+
+
+class InviteAcceptorTests(unittest.IsolatedAsyncioTestCase):
+    def acceptor(self, setting, screen, image="invite.png"):
+        self.pressed = 0
+        self.logged: list[tuple[str, str]] = []
+
+        def press() -> None:
+            self.pressed += 1
+
+        return invite_accept.InviteAcceptor(setting, log=lambda message, level: self.logged.append((message, level)), screen=screen, press_enter=press, find_image=lambda: image)
+
     async def test_manual_route_touches_nothing(self) -> None:
-        acceptor = invite_accept.InviteAcceptor("manual", log=lambda message, level: None)
+        screen = FakeScreen(visible=True)
+        acceptor = self.acceptor("manual", screen)
         await acceptor.prepare()
         await acceptor.attempt()
         acceptor.close()
+        self.assertEqual((self.pressed, screen.looked_for), (0, []))
+        self.assertEqual(self.logged[0][1], "WARNING")
+
+    async def test_enter_is_pressed_only_while_the_invite_is_on_screen(self) -> None:
+        screen = FakeScreen(visible=False)
+        acceptor = self.acceptor(None, screen)
+        await acceptor.prepare()
+        await acceptor.attempt()
+        self.assertEqual((self.pressed, screen.looked_for), (0, ["invite.png"]))
+        screen.visible = True
+        await acceptor.attempt()
+        self.assertEqual(self.pressed, 1)
+        self.assertIn("pressing Enter", self.logged[-1][0])
+        screen.visible = False
+        await acceptor.attempt()
+        self.assertEqual(self.pressed, 1)
+
+    async def test_nothing_is_pressed_outside_the_wait_for_the_invite(self) -> None:
+        screen = FakeScreen(visible=True)
+        acceptor = self.acceptor("auto", screen)
+        await acceptor.attempt()
+        await acceptor.prepare()
+        acceptor.close()
+        await acceptor.attempt()
+        self.assertEqual((self.pressed, screen.looked_for), (0, []))
+
+    async def test_a_missing_template_means_someone_accepts_by_hand(self) -> None:
+        screen = FakeScreen(visible=True)
+        acceptor = self.acceptor("auto", screen, image=None)
+        await acceptor.prepare()
+        await acceptor.attempt()
+        self.assertEqual(self.pressed, 0)
+        self.assertEqual(self.logged[0][1], "WARNING")
+        self.assertIn("template is missing", self.logged[0][0])
 
 
 if __name__ == "__main__":

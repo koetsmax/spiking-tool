@@ -1,100 +1,83 @@
 """Accepting an incoming game invite on a hold PC.
 
-Which route works has to be found on a real PC first (see ``tools/manual/test_accept_invite.py``), so
-the route is a setting, ``invite_accept`` in config.toml:
+``invite_accept`` in config.toml picks how:
 
+``auto``
+    Look for the invite in the game window and press Enter when it is there. Nothing is
+    pressed while it is not on screen. This is the default.
 ``manual``
-    Do nothing. A person accepts the invite on the PC. This is the default.
-``guide``
-    Hold the Xbox button of a virtual controller for two seconds, which is how Windows
-    lets a controller accept the invite pop-up. Needs the ViGEmBus driver (``vgamepad``).
-``keys: <steps>``
-    Replay a fixed sequence, steps separated by commas:
-    a key or combination (``win+g``, ``enter``), ``wait <seconds>``,
-    ``hold <key> <seconds>`` or ``click <x> <y>`` (screen coordinates).
-    Example: ``keys: win+g, wait 2, tab, enter``.
+    Do nothing. A person accepts the invite on the PC.
 
-Parsing is plain Python; the keyboard, mouse and controller modules load only when a step runs.
+The template is built in (``sot/templates/accept_invite.png``): the words "has invited you
+to join their crew in High Seas.", without the name of whoever invites. A file
+``img/accept_invite.png`` in the client's folder takes its place, for when a game update
+changes how the invite looks.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
-from typing import Callable, Optional
+import os
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 METHOD_MANUAL = "manual"
-METHOD_GUIDE = "guide"
-METHOD_KEYS = "keys"
-GUIDE_HOLD_SECONDS = 2.0
-MAX_STEP_SECONDS = 60.0
+METHOD_AUTO = "auto"
+# Optional replacement next to the client, like the other templates in img/.
+INVITE_IMAGE = "img/accept_invite.png"
+BUILT_IN_INVITE_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "accept_invite.png")
 
 
-@dataclass(frozen=True)
-class Step:
-    kind: str  # "press", "wait", "hold" or "click"
-    key: str = ""
-    seconds: float = 0.0
-    x: int = 0
-    y: int = 0
-
-
-def _seconds(text: str) -> float:
-    value = float(text)
-    if not 0 <= value <= MAX_STEP_SECONDS:
-        raise ValueError(f"{text} seconds is outside 0-{MAX_STEP_SECONDS:.0f}")
-    return value
-
-
-def parse_steps(text: str) -> list[Step]:
-    """Parse the part after ``keys:``. Raises ``ValueError`` with the offending step."""
-    steps: list[Step] = []
-    for raw in text.split(","):
-        part = raw.strip().lower()
-        if not part:
-            continue
-        words = part.split()
-        try:
-            if words[0] == "wait" and len(words) == 2:
-                steps.append(Step("wait", seconds=_seconds(words[1])))
-            elif words[0] == "hold" and len(words) == 3:
-                steps.append(Step("hold", key=words[1], seconds=_seconds(words[2])))
-            elif words[0] == "click" and len(words) == 3:
-                steps.append(Step("click", x=int(words[1]), y=int(words[2])))
-            elif len(words) == 1 and words[0] not in ("wait", "hold", "click"):
-                steps.append(Step("press", key=words[0]))
-            else:
-                raise ValueError("not a key, 'wait N', 'hold KEY N' or 'click X Y'")
-        except ValueError as error:
-            raise ValueError(f"bad invite_accept step {raw.strip()!r}: {error}") from None
-    if not steps:
-        raise ValueError("invite_accept 'keys:' needs at least one step")
-    return steps
-
-
-def parse_method(setting: Optional[str]) -> tuple[str, list[Step]]:
-    """Turn the config value into (method, steps). Raises ``ValueError`` for an unknown value."""
-    text = (setting or "").strip() or METHOD_MANUAL
+def parse_method(setting: Optional[str]) -> str:
+    """Turn the config value into a method. Raises ``ValueError`` for an unknown value."""
+    text = (setting or "").strip() or METHOD_AUTO
     lowered = text.lower()
-    if lowered in (METHOD_MANUAL, METHOD_GUIDE):
-        return lowered, []
-    if lowered.startswith(METHOD_KEYS + ":"):
-        return METHOD_KEYS, parse_steps(text[len(METHOD_KEYS) + 1 :])
-    raise ValueError(f"unknown invite_accept value {text!r} (use manual, guide or keys: ...)")
+    if lowered in (METHOD_MANUAL, METHOD_AUTO):
+        return lowered
+    raise ValueError(f"unknown invite_accept value {text!r} (use auto or manual)")
+
+
+def invite_image_path() -> Optional[str]:
+    """The template to look for: the one in img/ when there is one, else the built-in one."""
+    for path in (INVITE_IMAGE, BUILT_IN_INVITE_IMAGE):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _press_enter() -> None:
+    import keyboard
+
+    keyboard.press_and_release("enter")
 
 
 class InviteAcceptor:
-    def __init__(self, setting: Optional[str] = None, *, log: Optional[Callable[[str, str], None]] = None) -> None:
+    """
+    ``screen`` is the client's ``GameScreenMatcher``; ``press_enter`` and ``find_image`` are
+    replaceable for tests.
+    """
+
+    def __init__(
+        self,
+        setting: Optional[str] = None,
+        *,
+        log: Optional[Callable[[str, str], None]] = None,
+        screen: Any = None,
+        press_enter: Callable[[], None] = _press_enter,
+        find_image: Callable[[], Optional[str]] = invite_image_path,
+    ) -> None:
         self._log = log
+        self._screen = screen
+        self._press_enter = press_enter
+        self._find_image = find_image
+        self._image: Optional[str] = None
         try:
-            self.method, self._steps = parse_method(setting)
+            self.method = parse_method(setting)
         except ValueError as error:
             self._write(f"{error}; falling back to manual", "ERROR")
-            self.method, self._steps = METHOD_MANUAL, []
-        self._pad = None
+            self.method = METHOD_MANUAL
 
     def _write(self, message: str, level: str = "INFO") -> None:
         if self._log:
@@ -104,57 +87,26 @@ class InviteAcceptor:
 
     async def prepare(self) -> None:
         """Called when a hold starts waiting for its invite."""
+        self._image = None
         if self.method == METHOD_MANUAL:
             self._write("invite_accept is 'manual': someone has to accept the invite on this PC", "WARNING")
-        elif self.method == METHOD_GUIDE and self._pad is None:
-            # Plug the virtual controller in early, so Windows shows the controller prompt.
-            import vgamepad
-
-            self._pad = vgamepad.VX360Gamepad()
-            self._write("Virtual controller connected for accepting the invite")
+            return
+        image = self._find_image() if self._screen is not None else None
+        if image is None:
+            self._write("The invite cannot be accepted automatically (its template is missing): someone has to accept it on this PC", "WARNING")
+            return
+        self._image = image
+        self._write("The invite is accepted automatically once it is on screen")
 
     async def attempt(self) -> None:
-        """One try at accepting a pending invite."""
-        if self.method == METHOD_GUIDE:
-            await self._hold_guide()
-        elif self.method == METHOD_KEYS:
-            await self._replay()
-
-    async def _hold_guide(self) -> None:
-        import vgamepad
-
-        if self._pad is None:
-            self._pad = vgamepad.VX360Gamepad()
-        button = vgamepad.XUSB_BUTTON.XUSB_GAMEPAD_GUIDE
-        self._pad.press_button(button=button)
-        self._pad.update()
-        try:
-            await asyncio.sleep(GUIDE_HOLD_SECONDS)
-        finally:
-            self._pad.release_button(button=button)
-            self._pad.update()
-
-    async def _replay(self) -> None:
-        import keyboard
-
-        for step in self._steps:
-            if step.kind == "wait":
-                await asyncio.sleep(step.seconds)
-            elif step.kind == "press":
-                keyboard.press_and_release(step.key)
-                await asyncio.sleep(0.3)
-            elif step.kind == "hold":
-                keyboard.press(step.key)
-                try:
-                    await asyncio.sleep(step.seconds)
-                finally:
-                    keyboard.release(step.key)
-            elif step.kind == "click":
-                import pyautogui
-
-                pyautogui.click(step.x, step.y)
-                await asyncio.sleep(0.3)
+        """One try at accepting a pending invite; the hold runner calls this every few seconds."""
+        if self._image is None:
+            return
+        if not await asyncio.to_thread(self._screen.screen_visible, self._image):
+            return
+        self._write("The invite is on screen, pressing Enter to accept it")
+        self._press_enter()
 
     def close(self) -> None:
-        """Unplug the virtual controller, so it cannot steer the game during the hold."""
-        self._pad = None
+        """Called when the wait for the invite is over."""
+        self._image = None

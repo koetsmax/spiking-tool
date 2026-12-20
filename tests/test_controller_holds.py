@@ -430,6 +430,37 @@ class ControllerWindowTests(unittest.TestCase):
         self.socket.handlers["hold_state"]({"api_enabled": True, "holds": [hold("r1", "alpha", state="booting", message="Launching the game")], "pool": [pool_entry("alpha", busy_hold="bot:r1")]})
         self.assertEqual(self.window.log_store.get_lines("PC-alpha"), ["[Hold] r1 for player: Dana, ship: Brig 4  [bot / r1]: Booting - Launching the game"])
 
+    def test_the_log_view_does_not_scroll_by_itself(self) -> None:
+        tab = self.window.logging_tab
+        self.window.tabs.setCurrentWidget(tab)
+        self.window.show()
+        for number in range(300):
+            self.window.log_store.append("PC-alpha", f"line {number}")
+        tab.sync_client_list(["PC-alpha", "PC-beta"])
+        tab.client_list.setCurrentRow(1)
+        tab.client_list.setCurrentRow(0)  # opening PC-alpha's log
+        scrollbar = tab.log_view.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())  # a log opens at its newest lines
+
+        scrollbar.setValue(40)
+        self.window.log_store.append("PC-alpha", "a new line")
+        tab.append_log("PC-alpha", "a new line")
+        self.assertEqual(scrollbar.value(), 40)
+        self.assertIn("a new line", tab.log_view.toPlainText())
+
+        # Also at the very end, where a text view would normally follow new lines.
+        scrollbar.setValue(scrollbar.maximum())
+        at_the_end = scrollbar.value()
+        for number in range(20):
+            tab.append_log("PC-alpha", f"later line {number}")
+        self.assertEqual(scrollbar.value(), at_the_end)
+        self.assertGreater(scrollbar.maximum(), at_the_end)
+
+        scrollbar.setValue(40)
+        tab.sync_client_list(["PC-alpha", "PC-beta"])  # the client list refreshed
+        self.assertEqual(scrollbar.value(), 40)
+
     def test_holds_tab_takes_the_full_width(self) -> None:
         self.window.show()
         self.window.tabs.setCurrentWidget(self.window.holds_tab)
