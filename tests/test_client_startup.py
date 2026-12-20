@@ -8,7 +8,7 @@ import os
 import tempfile
 import unittest
 
-from spiking_tool import audio_mute, auto_signin, client_update, console_session, startup_task, virtual_display, wake_setup
+from spiking_tool import audio_mute, auto_signin, bundled_templates, client_update, console_session, startup_task, virtual_display, wake_setup
 from spiking_tool.client_update import Attempt, Release
 from spiking_tool.virtual_display import Screen
 
@@ -784,6 +784,53 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("access denied", logged.records[1].getMessage())
             client_update.report_last_update(folder)  # nothing left to report
             self.assertFalse(os.path.exists(os.path.join(folder, "update.log")))
+
+
+def write_file(folder: str, name: str, content: bytes) -> str:
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    with open(path, "wb") as handle:
+        handle.write(content)
+    return path
+
+
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+class BundledTemplateTests(unittest.TestCase):
+    def test_a_pc_without_templates_gets_all_of_them(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            packed, local = os.path.join(folder, "packed"), os.path.join(folder, "client", "img")
+            write_file(packed, "start_screen.png", b"start")
+            write_file(packed, "accept_invite.png", b"invite")
+            self.assertEqual(bundled_templates.unpack_templates(packed, local), ["accept_invite.png", "start_screen.png"])
+            self.assertEqual(read_file(os.path.join(local, "start_screen.png")), b"start")
+            self.assertEqual(sorted(os.listdir(local)), ["accept_invite.png", "start_screen.png"])
+
+    def test_the_build_replaces_an_older_template_and_leaves_the_rest_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            packed, local = os.path.join(folder, "packed"), os.path.join(folder, "img")
+            write_file(packed, "start_screen.png", b"new crop")
+            write_file(packed, "sail_screen.png", b"sail")
+            write_file(local, "start_screen.png", b"old crop")
+            same = write_file(local, "sail_screen.png", b"sail")
+            os.utime(same, (1_000_000, 1_000_000))
+            write_file(local, "error_continue.png", b"only on this pc")
+            self.assertEqual(bundled_templates.unpack_templates(packed, local), ["start_screen.png"])
+            self.assertEqual(read_file(os.path.join(local, "start_screen.png")), b"new crop")
+            self.assertEqual(os.path.getmtime(same), 1_000_000)
+            self.assertEqual(read_file(os.path.join(local, "error_continue.png")), b"only on this pc")
+            self.assertEqual(sorted(os.listdir(local)), ["error_continue.png", "sail_screen.png", "start_screen.png"])
+
+    def test_a_folder_that_cannot_be_written_does_not_stop_the_client(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            packed = os.path.join(folder, "packed")
+            write_file(packed, "start_screen.png", b"start")
+            in_the_way = write_file(folder, "img", b"a file where the folder should be")
+            with self.assertLogs(bundled_templates.logger, "WARNING"):
+                self.assertEqual(bundled_templates.unpack_templates(packed, in_the_way), [])
 
 
 if __name__ == "__main__":

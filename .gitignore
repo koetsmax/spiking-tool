@@ -1,7 +1,6 @@
 CLAUDE.md
 config.toml
 controller.toml
-img/
 SDK/
 TempClient.exe
 # Saved server state of a run from the repo (hold PC list, fleet settings)

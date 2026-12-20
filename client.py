@@ -19,6 +19,7 @@ from client_handlers import ClientLifecycle, ClientSessionState, register_client
 from spiking_tool import startup_task
 from spiking_tool.audio_mute import mute_outputs
 from spiking_tool.auto_signin import ensure_auto_signin
+from spiking_tool.bundled_templates import bundled_templates_dir, unpack_templates
 from spiking_tool.client_update import maybe_update_client
 from spiking_tool.client_logging import client_logs_dir, install_client_logging
 from spiking_tool.console_session import ConsoleSessionKeeper, is_remote_session
@@ -46,6 +47,16 @@ def _app_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.getcwd()
+
+
+def _unpack_templates() -> None:
+    """Write the template pictures packed into client.exe into ``img`` beside it."""
+    source = bundled_templates_dir()
+    if source is None:
+        return
+    written = unpack_templates(source, os.path.join(_app_dir(), "img"))
+    if written:
+        logger.info("Template pictures written from this build: %s", ", ".join(written))
 
 
 def _config_path() -> str:
@@ -306,6 +317,7 @@ async def main():
         sys.exit(0)
 
     logger.info("Starting client...")
+    _unpack_templates()
 
     spike_tool_temp = os.path.join(os.environ["LOCALAPPDATA"], "SpikingTool")
     await ensure_ip_database(spike_tool_temp)

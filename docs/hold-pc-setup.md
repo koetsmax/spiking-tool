@@ -33,8 +33,9 @@ sets the starting value.
 1. Start `client.exe` once by hand and answer Yes to the one UAC prompt. The client then
    registers the scheduled task `SpikingToolClient` itself. From then on it starts with
    administrator rights without a prompt, both when you double-click it and, on a PC with a
-   `gamertag`, 30 seconds after sign-in. The program's folder must contain `config.toml` and
-   `img\`. If the program is moved, the next start asks once more and corrects the task.
+   `gamertag`, 30 seconds after sign-in. The program's folder must contain `config.toml`.
+   The template pictures come with `client.exe`: it writes them into `img\` beside itself
+   at every start. If the program is moved, the next start asks once more and corrects the task.
    (`scripts\install_startup.ps1` does the same by hand and is only needed when the client
    runs from source through `run_client_admin.bat`.)
 2. Automatic sign-in. Without it the PC stops at the sign-in screen after a wake and the
@@ -174,10 +175,11 @@ in the game window for the words "has invited you to join their crew in High Sea
 presses Enter when they are there. Nothing is pressed while they are not on screen. The log
 then says `The invite is on screen, pressing Enter to accept it`.
 
-The picture it looks for is `img\accept_invite.png` beside the client, with the other
-templates. Copy it there on every hold PC. Without it the client logs that the file is missing
-and a person has to accept. If a game update changes how the invite looks, replace the file
-with a new crop, taken from the game at 800x600 and without the inviting player's name.
+The picture it looks for is `img\accept_invite.png`, which comes with `client.exe` like the
+other templates. If a game update changes how the invite looks, replace `img/accept_invite.png`
+in the repository with a new crop, taken from the game at 800x600 and without the inviting
+player's name, and build a new client. A file changed by hand on a PC is put back at the next
+client start.
 
 `invite_accept = "manual"` in `config.toml` switches this off: then a person presses Enter on
 the hold PC, for example through Remote Desktop (section 2).
@@ -189,7 +191,9 @@ friends.
 
 While joining, the client recognises the "connection lost" screen. To recognise other error
 screens too, save a crop of the error dialog's Continue button, taken at 800x600, as
-`img\error_continue.png`.
+`img\error_continue.png` in the repository's `img` folder and build a new client. On one PC
+only, the file can also be put into `img\` beside the client by hand: the client leaves
+pictures alone that are not part of the build.
 
 ## 8. Sound
 

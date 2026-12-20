@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import glob
 import os
 
 block_cipher = None
@@ -10,6 +11,13 @@ ROOT = SPECPATH
 datas = [
     (os.path.join(ROOT, 'afk', 'v2', 'anti-afk-v2.exe'), 'anti-afk-v2.exe'),
 ]
+
+# The template pictures. The client writes them into img\ beside itself at start
+# (spiking_tool/bundled_templates.py), so a build brings its templates along.
+templates = sorted(glob.glob(os.path.join(ROOT, 'img', '*.png')))
+if not templates:
+    raise SystemExit('No template pictures found in img/. They are packed into client.exe.')
+datas += [(path, 'img') for path in templates]
 
 a = Analysis(
     ['client.py'],
