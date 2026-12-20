@@ -6,7 +6,6 @@ import importlib.util
 import os
 import socket
 import sys
-import tempfile
 import unittest
 from collections import namedtuple
 
@@ -105,24 +104,6 @@ class InviteRouteTests(unittest.TestCase):
             self.assertEqual(logged[0][1], "ERROR")
             self.assertIn(setting, logged[0][0])
 
-    def test_the_built_in_template_ships_with_the_code(self) -> None:
-        self.assertTrue(os.path.isfile(invite_accept.BUILT_IN_INVITE_IMAGE))
-        with open(os.path.join(ROOT, "client.spec"), encoding="utf-8") as spec:
-            self.assertIn("'sot', 'templates', 'accept_invite.png'", spec.read())
-
-    def test_a_template_in_img_replaces_the_built_in_one(self) -> None:
-        here = os.getcwd()
-        with tempfile.TemporaryDirectory() as folder:
-            os.chdir(folder)
-            try:
-                self.assertEqual(invite_accept.invite_image_path(), invite_accept.BUILT_IN_INVITE_IMAGE)
-                os.mkdir("img")
-                with open(invite_accept.INVITE_IMAGE, "wb") as image:
-                    image.write(b"png")
-                self.assertEqual(invite_accept.invite_image_path(), invite_accept.INVITE_IMAGE)
-            finally:
-                os.chdir(here)
-
 
 class FakeScreen:
     def __init__(self, visible: bool = False) -> None:
@@ -183,7 +164,7 @@ class InviteAcceptorTests(unittest.IsolatedAsyncioTestCase):
         await acceptor.attempt()
         self.assertEqual(self.pressed, 0)
         self.assertEqual(self.logged[0][1], "WARNING")
-        self.assertIn("template is missing", self.logged[0][0])
+        self.assertIn("img/accept_invite.png is missing", self.logged[0][0])
 
 
 if __name__ == "__main__":

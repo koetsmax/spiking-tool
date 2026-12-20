@@ -166,9 +166,10 @@ in the game window for the words "has invited you to join their crew in High Sea
 presses Enter when they are there. Nothing is pressed while they are not on screen. The log
 then says `The invite is on screen, pressing Enter to accept it`.
 
-The picture it looks for is built into the client. If a game update changes how the invite
-looks, save a new crop as `img\accept_invite.png` beside the client and that one is used
-instead. Take it from the game at 800x600 and leave the inviting player's name out.
+The picture it looks for is `img\accept_invite.png` beside the client, with the other
+templates. Copy it there on every hold PC. Without it the client logs that the file is missing
+and a person has to accept. If a game update changes how the invite looks, replace the file
+with a new crop, taken from the game at 800x600 and without the inviting player's name.
 
 `invite_accept = "manual"` in `config.toml` switches this off: then a person presses Enter on
 the hold PC, for example through Remote Desktop (section 2).

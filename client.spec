@@ -10,8 +10,6 @@ ROOT = SPECPATH
 datas = [
     (os.path.join(ROOT, 'afk', 'v2', 'anti-afk-v2.exe'), 'anti-afk-v2.exe'),
     (os.path.join(ROOT, 'update.ps1'), 'update.ps1'),
-    # Template of the invite, read by sot/invite_accept.py from next to itself.
-    (os.path.join(ROOT, 'sot', 'templates', 'accept_invite.png'), os.path.join('sot', 'templates')),
 ]
 
 a = Analysis(

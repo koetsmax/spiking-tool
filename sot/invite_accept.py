@@ -8,10 +8,9 @@
 ``manual``
     Do nothing. A person accepts the invite on the PC.
 
-The template is built in (``sot/templates/accept_invite.png``): the words "has invited you
-to join their crew in High Seas.", without the name of whoever invites. A file
-``img/accept_invite.png`` in the client's folder takes its place, for when a game update
-changes how the invite looks.
+The template is ``img/accept_invite.png`` in the client's folder, beside the other templates:
+the words "has invited you to join their crew in High Seas.", without the name of whoever
+invites. Without that file the invite has to be accepted by hand.
 """
 
 from __future__ import annotations
@@ -25,9 +24,7 @@ logger = logging.getLogger(__name__)
 
 METHOD_MANUAL = "manual"
 METHOD_AUTO = "auto"
-# Optional replacement next to the client, like the other templates in img/.
 INVITE_IMAGE = "img/accept_invite.png"
-BUILT_IN_INVITE_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "accept_invite.png")
 
 
 def parse_method(setting: Optional[str]) -> str:
@@ -40,11 +37,8 @@ def parse_method(setting: Optional[str]) -> str:
 
 
 def invite_image_path() -> Optional[str]:
-    """The template to look for: the one in img/ when there is one, else the built-in one."""
-    for path in (INVITE_IMAGE, BUILT_IN_INVITE_IMAGE):
-        if os.path.isfile(path):
-            return path
-    return None
+    """The template to look for, or None when it is not there."""
+    return INVITE_IMAGE if os.path.isfile(INVITE_IMAGE) else None
 
 
 def _press_enter() -> None:
@@ -93,7 +87,7 @@ class InviteAcceptor:
             return
         image = self._find_image() if self._screen is not None else None
         if image is None:
-            self._write("The invite cannot be accepted automatically (its template is missing): someone has to accept it on this PC", "WARNING")
+            self._write(f"The invite cannot be accepted automatically ({INVITE_IMAGE} is missing): someone has to accept it on this PC", "WARNING")
             return
         self._image = image
         self._write("The invite is accepted automatically once it is on screen")
