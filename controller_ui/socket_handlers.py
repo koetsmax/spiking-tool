@@ -24,7 +24,18 @@ def _log_roster_changes(controller: "ControllerWindow", roster: list[str]) -> No
 def register_socket_handlers(controller: "ControllerWindow") -> None:
     @controller.sio.event()
     def connect():
+        controller.set_connection_state("online")
         controller.request_client_roster()
+
+    @controller.sio.event()
+    def disconnect(*_args):
+        controller.set_connection_state("offline", "retrying")
+
+    @controller.sio.event()
+    def connect_error(data=None):
+        # The server's reason, for example a wrong controller key.
+        reason = data.get("message") if isinstance(data, dict) else data
+        controller.set_connection_state("offline", str(reason) if reason else "retrying")
 
     @controller.sio.event()
     def client_connect(data):
@@ -33,6 +44,7 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
         controller.client_manager.sync_client_roster(data)
         controller.sort_client_list()
         controller.logging_tab.sync_client_list(controller._sorted_client_names())
+        controller.schedule_row_fit()
 
     @controller.sio.event()
     def client_disconnect(data):
@@ -40,6 +52,7 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
         controller.client_manager.sync_client_roster(data)
         controller.sort_client_list()
         controller.logging_tab.sync_client_list(controller._sorted_client_names())
+        controller.schedule_row_fit()
 
     @controller.sio.event()
     def client_log(data):
@@ -69,6 +82,7 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
             controller.biggest_match_label,
             table=controller.client_table,
         )
+        controller.schedule_row_fit()
 
     @controller.sio.event()
     def fleet_state(data):
@@ -94,6 +108,7 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
         payload = {key: value for key, value in data.items() if key != "client"}
         controller.client_manager.set_client_afk_status(client_name, payload)
         controller.refresh_afk_status_column_visibility()
+        controller.schedule_row_fit()
 
     @controller.sio.event()
     def afk_state(data):
@@ -103,3 +118,4 @@ def register_socket_handlers(controller: "ControllerWindow") -> None:
             preserve_status=bool(data.get("preserve_status")),
         )
         controller.refresh_afk_status_column_visibility()
+        controller.schedule_row_fit()

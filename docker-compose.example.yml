@@ -13,6 +13,8 @@ services:
       REQUIRE_CLIENT_KEY: ${REQUIRE_CLIENT_KEY:-false}
       HOLD_API_KEYS: ${HOLD_API_KEYS}
       PORT: ${PORT:-5000}
+      # Saved state (hold PC list, fleet settings) goes on the volume below.
+      REGISTRY_PATH: /data/clients.json
     volumes:
       - spiking-data:/data
 

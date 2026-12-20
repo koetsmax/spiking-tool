@@ -87,6 +87,7 @@ class SpikingServer:
                 name=entry.name,
                 holds_enabled=entry.holds,
                 wakeable=entry.wakeable,
+                wake_problem=entry.wake_problem,
             )
         self.holds.drain()
         # Pool key -> sid of the connection that currently speaks for that hold PC.
@@ -480,8 +481,11 @@ class SpikingServer:
             broadcast=str(parsed.get("broadcast") or ""),
             holds_default=bool(parsed.get("holds")),
             version=str(parsed.get("version") or ""),
+            wake_problem=str(parsed.get("wol_problem") or "")[:200],
             now=now,
         )
+        if entry.wake_problem:
+            logger.warning("%s reports a Wake-on-LAN problem: %s", display_name, entry.wake_problem)
         self._pool_sids[key] = sid
         hold_status = parsed.get("hold")
         self.holds.client_online(
@@ -492,6 +496,7 @@ class SpikingServer:
             healthy=parsed.get("display_ok", True) is not False,
             afk_enabled=bool(parsed.get("afk")),
             wakeable=entry.wakeable,
+            wake_problem=entry.wake_problem,
             now=now,
             hold_status=hold_status if isinstance(hold_status, dict) else None,
         )
@@ -1003,6 +1008,6 @@ class SpikingServer:
 
 if __name__ == "__main__":
     setup_logging()
-    server = SpikingServer(ServerConfig.from_env())
+    server = SpikingServer(ServerConfig.from_env().with_writable_paths())
     logger.info("Starting spiking server")
     server.run()

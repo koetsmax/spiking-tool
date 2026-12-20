@@ -6,7 +6,7 @@ import hmac
 import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional
 
 from spiking_tool.holds import HoldTimings
@@ -14,6 +14,11 @@ from spiking_tool.holds import HoldTimings
 logger = logging.getLogger(__name__)
 
 _TRUE = {"1", "true", "yes", "on"}
+
+# Where the saved state goes when REGISTRY_PATH is not set: a "data" folder beside server.py,
+# which works for a run straight from the repo. The Docker image sets
+# REGISTRY_PATH=/data/clients.json itself, where /data is a volume.
+DEFAULT_STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
 
 def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
@@ -64,15 +69,26 @@ def parse_hold_api_keys(raw: str | None) -> dict[str, str]:
     return keys
 
 
+def _registry_path(env: Mapping[str, str]) -> str:
+    return env.get("REGISTRY_PATH", "").strip() or os.path.join(DEFAULT_STATE_DIR, "clients.json")
+
+
 def _fleet_state_path(env: Mapping[str, str]) -> str:
-    """FLEET_STATE_PATH, or fleet.json beside the hold PC list when only REGISTRY_PATH is set."""
+    """FLEET_STATE_PATH, or fleet.json beside the hold PC list."""
     explicit = env.get("FLEET_STATE_PATH", "").strip()
     if explicit:
         return explicit
-    registry_path = env.get("REGISTRY_PATH", "").strip()
-    if not registry_path:
-        return ""
-    return os.path.join(os.path.dirname(registry_path), "fleet.json")
+    return os.path.join(os.path.dirname(_registry_path(env)), "fleet.json")
+
+
+def _folder_problem(path: str) -> str:
+    """Why nothing can be saved at ``path`` ("" when it can): its folder is created if needed."""
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as error:
+        return error.strerror or str(error)
+    return "" if os.access(directory, os.W_OK) else "Permission denied"
 
 
 def keys_match(provided: object, expected: str) -> bool:
@@ -127,12 +143,40 @@ class ServerConfig:
             client_key=env.get("CLIENT_KEY", "").strip(),
             require_client_key=_flag(env, "REQUIRE_CLIENT_KEY", False),
             hold_api_keys=parse_hold_api_keys(env.get("HOLD_API_KEYS")),
-            registry_path=env.get("REGISTRY_PATH", "").strip(),
+            registry_path=_registry_path(env),
             fleet_state_path=_fleet_state_path(env),
             wol_port=int(_number(env, "WOL_PORT", 9)),
             wol_repeats=int(_number(env, "WOL_REPEATS", 3)),
             timings=timings,
         )
+
+    def with_writable_paths(self) -> "ServerConfig":
+        """
+        Check that the saved state can be written, once, at startup.
+
+        A path that cannot be used (typically the Docker path /data/... in a .env that is
+        used for a run outside Docker) is replaced by the default folder beside server.py,
+        with a warning, instead of failing on every save later.
+        """
+        changes: dict[str, str] = {}
+        for name, filename in (("registry_path", "clients.json"), ("fleet_state_path", "fleet.json")):
+            path = getattr(self, name)
+            problem = _folder_problem(path) if path else ""
+            if not problem:
+                continue
+            fallback = os.path.join(DEFAULT_STATE_DIR, filename)
+            if os.path.abspath(path) == os.path.abspath(fallback) or _folder_problem(fallback):
+                logger.error("%s cannot be written (%s): what it holds is lost on restart", path, problem)
+                continue
+            logger.warning(
+                "%s cannot be written here (%s); using %s instead. /data only exists in the Docker image: "
+                "remove REGISTRY_PATH from .env for a run outside Docker",
+                path,
+                problem,
+                fallback,
+            )
+            changes[name] = fallback
+        return replace(self, **changes) if changes else self
 
     def log_summary(self) -> None:
         # Key lengths help spot a key that was changed on the way in: a shell that loads .env
@@ -157,6 +201,10 @@ class ServerConfig:
             logger.info("Hold API enabled for: %s", ", ".join(sorted(self.hold_api_keys)))
         else:
             logger.info("Hold API disabled (HOLD_API_KEYS is not set)")
+        if self.registry_path:
+            logger.info("Hold PC list: %s", self.registry_path)
+        if self.fleet_state_path:
+            logger.info("Fleet settings: %s", self.fleet_state_path)
         if not self.registry_path:
             logger.warning("REGISTRY_PATH is not set: hold PCs are forgotten on restart and cannot be woken after one")
         if not self.fleet_state_path:

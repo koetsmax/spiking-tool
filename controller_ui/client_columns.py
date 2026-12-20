@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from controller_ui.main_window import ControllerWindow
 
 MetricState = Literal["unknown", "ok", "bad"]
+CLIENT_ROW_HEIGHT = 40
 
 _METRIC_COLORS = {
     "ok": "#a6e3a1",
@@ -202,7 +203,7 @@ class ShipColumn(ClientColumnSpec):
         return QHeaderView.ResizeMode.Fixed
 
     def fixed_width(self) -> Optional[int]:
-        return 120
+        return 126
 
     def populate(self, table, row, column_index, client, window) -> None:
         ship_types = ["Sloop", "Brigantine", "Galleon", "Captaincy"]
@@ -213,7 +214,7 @@ class ShipColumn(ClientColumnSpec):
         combo.setCurrentText(ship_type)
         combo.blockSignals(False)
         combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        combo.setMaximumWidth(112)
+        combo.setFixedWidth(110)
         client.ship_combo = combo
 
         def ship_type_changed(text, c=client):
@@ -226,7 +227,7 @@ class ShipColumn(ClientColumnSpec):
         combo.currentTextChanged.connect(ship_type_changed)
         container = QWidget()
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(4, 0, 4, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(combo, 0, Qt.AlignmentFlag.AlignLeft)
         table.setCellWidget(row, column_index, container)
 
@@ -284,7 +285,7 @@ class AfkToggleColumn(ClientColumnSpec):
         return QHeaderView.ResizeMode.Fixed
 
     def fixed_width(self) -> Optional[int]:
-        return 56
+        return 60
 
     def populate(self, table, row, column_index, client, window) -> None:
         button = QPushButton("Off")
@@ -337,7 +338,7 @@ class KillColumn(ClientColumnSpec):
         return QHeaderView.ResizeMode.Fixed
 
     def fixed_width(self) -> Optional[int]:
-        return 56
+        return 60
 
     def populate(self, table, row, column_index, client, window) -> None:
         button = QPushButton("Kill")
@@ -429,8 +430,40 @@ def configure_client_table(table: QTableWidget) -> None:
         width = spec.fixed_width()
         if width is not None:
             table.setColumnWidth(index, width)
-    table.verticalHeader().setDefaultSectionSize(40)
+    table.verticalHeader().setDefaultSectionSize(CLIENT_ROW_HEIGHT)
+    table.horizontalHeader().setHighlightSections(False)
     refresh_afk_status_column_visibility(table, {})
+
+
+def fit_client_rows(table: QTableWidget, clients: dict[str, "Client"]) -> None:
+    """Make a row taller when its status or AFK status wraps onto more lines than fit."""
+    rows = {name: row for row, name in enumerate(sorted_row_names(table, clients))}
+    for name, client in clients.items():
+        row = rows.get(name)
+        if row is None:
+            continue
+        needed = CLIENT_ROW_HEIGHT
+        for label in (client.status_label, client.afk_status_label):
+            if label is not None and label.isVisibleTo(table) and label.width() > 0:
+                needed = max(needed, label.heightForWidth(label.width()) + 14)
+        if table.rowHeight(row) != needed:
+            table.setRowHeight(row, needed)
+
+
+def sorted_row_names(table: QTableWidget, clients: dict[str, "Client"]) -> list[str]:
+    """Client names in table row order (the row of a client is where its status label sits)."""
+    names: list[tuple[int, str]] = []
+    status_column = column_index("status")
+    for name, client in clients.items():
+        label = client.status_label
+        if label is None:
+            continue
+        for row in range(table.rowCount()):
+            container = table.cellWidget(row, status_column)
+            if container is not None and container.isAncestorOf(label):
+                names.append((row, name))
+                break
+    return [name for _, name in sorted(names)]
 
 
 def populate_client_row(

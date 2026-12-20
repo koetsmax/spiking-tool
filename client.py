@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tarfile
+import threading
 import time
 import traceback
 
@@ -14,11 +15,14 @@ import tomlkit
 import logging
 
 import sot
-from client_handlers import ClientSessionState, register_client_handlers
+from client_handlers import ClientLifecycle, ClientSessionState, register_client_handlers
+from spiking_tool import startup_task
 from spiking_tool.client_update import maybe_update_client
-from spiking_tool.client_logging import install_client_logging
+from spiking_tool.client_logging import client_logs_dir, install_client_logging
 from spiking_tool.display_check import check_display
 from spiking_tool.net_identity import wake_identity
+from spiking_tool.tray import TrayIcon
+from spiking_tool.wake_setup import ensure_wake_on_lan
 from spiking_tool.win_console import hide_console_window
 
 VERSION = "3.6.0"
@@ -27,6 +31,9 @@ RECONNECT_DELAY_SECONDS = 3
 STARTUP_RETRY_DELAY_SECONDS = 10
 IP_DATABASE_URL = "https://ipdb.ashen.info"
 IP_DATABASE_MAX_AGE_SECONDS = 86400
+# Quit in the tray menu closes the game first when a hold is running; if that hangs, the
+# client still ends after this long.
+TRAY_QUIT_FORCE_SECONDS = 75
 logger = logging.getLogger(__name__)
 
 
@@ -71,15 +78,73 @@ def get_config():
     return config_file
 
 
-def _read_show_console_config() -> bool | None:
+def _read_config_flag(key: str) -> bool | None:
+    """A true/false key of config.toml, read on its own (before the client has started)."""
     try:
         with open(_config_path(), "r", encoding="UTF-8") as f:
             doc = tomlkit.parse(f.read())
-        if "show_console" in doc:
-            return bool(doc["show_console"])
+        if key in doc:
+            return bool(doc[key])
     except (FileNotFoundError, OSError, ValueError):
         pass
     return None
+
+
+def _read_show_console_config() -> bool | None:
+    return _read_config_flag("show_console")
+
+
+def _use_startup_task() -> bool:
+    """Optional config.toml key ``startup_task = false`` keeps the client away from Task Scheduler."""
+    return _read_config_flag("startup_task") is not False
+
+
+def _ensure_startup_task(config) -> None:
+    """
+    Register the task that starts this program elevated without a UAC prompt (packaged client only).
+
+    A hold PC (one with a gamertag) also starts the client at sign-in, because it is woken
+    over the network with nobody there; ``start_at_logon`` in config.toml overrides that.
+    """
+    if not _running_frozen() or not _use_startup_task():
+        return
+    start_at_logon = config.get("start_at_logon")
+    if start_at_logon is None:
+        start_at_logon = bool(_config_text(config, "gamertag"))
+    try:
+        result = startup_task.ensure_task(os.path.abspath(sys.executable), start_at_logon=bool(start_at_logon))
+    except Exception as error:  # pylint: disable=broad-except
+        logger.warning("Could not register the startup task (%s); starting the client will keep asking for permission", error)
+        return
+    if result != "unchanged":
+        logger.info(
+            "Startup task %s: this client now starts without a UAC prompt%s",
+            result,
+            ", and by itself when this user signs in" if start_at_logon else "",
+        )
+
+
+def _start_tray(config, lifecycle: ClientLifecycle, loop: asyncio.AbstractEventLoop) -> None:
+    """Tray icon with Quit, so a client that runs without a window can be stopped by hand."""
+
+    def quit_client() -> None:
+        logger.info("Quit chosen in the tray menu")
+        if lifecycle.request_shutdown is None:
+            # Still starting up (update check, database download): nothing to wind down yet.
+            tray.stop()
+            os._exit(0)
+        force = threading.Timer(TRAY_QUIT_FORCE_SECONDS, lambda: os._exit(0))
+        force.daemon = True
+        force.start()
+        asyncio.run_coroutine_threadsafe(lifecycle.request_shutdown("the tray menu"), loop)
+
+    tray = TrayIcon(
+        f"Spiking Tool client {VERSION} ({config['name']})",
+        on_quit=quit_client,
+        logs_dir=client_logs_dir(),
+    )
+    if tray.start():
+        lifecycle.exit_hooks.append(tray.stop)
 
 
 def _show_console() -> bool:
@@ -187,9 +252,14 @@ async def main():
         hide_console_window()
 
     config = get_config()
+    lifecycle = ClientLifecycle()
+    _start_tray(config, lifecycle, asyncio.get_running_loop())
+    await asyncio.to_thread(_ensure_startup_task, config)
 
     logger.info("Checking for updates...")
     if maybe_update_client(VERSION):
+        for hook in lifecycle.exit_hooks:
+            hook()
         sys.exit(0)
 
     logger.info("Starting client...")
@@ -215,10 +285,37 @@ async def main():
         client_state,
         gamertag=gamertag,
         invite_accept=_config_text(config, "invite_accept") or None,
+        lifecycle=lifecycle,
     )
 
-    wake = {"mac": "", "broadcast": ""}
+    wake = {"mac": "", "broadcast": "", "checked": False, "problem": ""}
     display = {"ok": True}
+
+    async def prepare_wake_on_lan() -> None:
+        """
+        Hold PCs are woken over the network: set the Windows side of that up, once, as soon
+        as the network card that reaches the server is known (and the BIOS side on HP PCs).
+        What cannot be fixed here is reported to the server.
+        """
+        if not gamertag or wake["checked"]:
+            return
+        if not wake["mac"]:
+            wake["mac"], wake["broadcast"] = wake_identity(config["url"])
+        if not wake["mac"]:
+            return  # no network yet; tried again before the next connection attempt
+        wake["checked"] = True
+        setup = await asyncio.to_thread(ensure_wake_on_lan, wake["mac"])
+        wake["problem"] = setup.problem
+        for change in setup.changes:
+            logger.info("Wake-on-LAN: %s", change)
+        if setup.ok:
+            logger.info(
+                "Wake-on-LAN: Windows is set up for %s; %s",
+                setup.adapter,
+                "the BIOS settings are right too" if setup.bios_checked else "the BIOS setting cannot be seen on this make of PC and has to be checked by hand",
+            )
+        else:
+            logger.error("Wake-on-LAN is not ready: %s", setup.problem)
     if gamertag:
         display["ok"], display_problem = check_display()
         if display["ok"]:
@@ -242,6 +339,7 @@ async def main():
                     "mac": wake["mac"],
                     "broadcast": wake["broadcast"],
                     "display_ok": display["ok"],
+                    "wol_problem": wake["problem"],
                     "afk": anti_afk_manager.enabled,
                     "hold": hold_runner.status() if hold_runner is not None else None,
                 }
@@ -257,6 +355,7 @@ async def main():
                 pass
 
             try:
+                await prepare_wake_on_lan()
                 await sio.connect(config["url"], auth=build_auth)
                 await sio.wait()
             except socketio.exceptions.ConnectionError as exc:
@@ -301,7 +400,11 @@ if __name__ == "__main__":
             traceback.print_exc()
             sys.exit(1)
     elif _running_frozen():
-        # Packaged Client.exe — elevation target is the built binary, not venv python.
+        # Packaged Client.exe. Once the client has registered its startup task, the task
+        # starts it elevated without a UAC prompt; before that (the very first start, or
+        # after the program was moved) Windows asks once.
+        if _use_startup_task() and startup_task.start_through_task(os.path.abspath(sys.executable)):
+            sys.exit(0)
         try:
             pyuac.runAsAdmin(wait=False)
         except Exception as exc:

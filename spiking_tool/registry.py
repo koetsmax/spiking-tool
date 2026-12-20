@@ -28,6 +28,8 @@ class RegistryEntry:
     holds: bool = False
     last_seen: float = 0.0
     version: str = ""
+    # What the client last said is wrong with its Wake-on-LAN setup ("" = fine or not reported).
+    wake_problem: str = ""
 
     @property
     def wakeable(self) -> bool:
@@ -86,6 +88,7 @@ class ClientRegistry:
         broadcast: str = "",
         holds_default: bool = False,
         version: str = "",
+        wake_problem: str = "",
         now: float,
     ) -> RegistryEntry:
         """Remember a hold PC that just connected.
@@ -100,6 +103,7 @@ class ClientRegistry:
         entry.gamertag = gamertag
         entry.name = name
         entry.version = version
+        entry.wake_problem = wake_problem
         entry.last_seen = now
         if mac:
             try:

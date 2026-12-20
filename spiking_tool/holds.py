@@ -103,6 +103,8 @@ class PoolClient:
     healthy: bool = True
     afk_enabled: bool = False
     wakeable: bool = False
+    # What the client says is wrong with its Wake-on-LAN setup ("" = fine, or not reported).
+    wake_problem: str = ""
     needs_attention: str = ""
     busy_hold: Optional[str] = None
     cleanup_deadline: Optional[float] = None
@@ -132,6 +134,7 @@ class PoolClient:
             "healthy": self.healthy,
             "afk_enabled": self.afk_enabled,
             "wakeable": self.wakeable,
+            "wake_problem": self.wake_problem,
             "needs_attention": self.needs_attention,
             "busy_hold": self.busy_hold,
         }
@@ -270,7 +273,7 @@ class HoldManager:
 
     # ------------------------------------------------------------- pool updates
 
-    def register_known_client(self, gamertag: str, *, name: str = "", holds_enabled: bool = False, wakeable: bool = False) -> None:
+    def register_known_client(self, gamertag: str, *, name: str = "", holds_enabled: bool = False, wakeable: bool = False, wake_problem: str = "") -> None:
         """Seed the pool from the registry so switched-off PCs can be woken."""
         key = client_key(gamertag)
         if not key:
@@ -281,6 +284,7 @@ class HoldManager:
         client.name = name or client.name
         client.holds_enabled = holds_enabled
         client.wakeable = wakeable
+        client.wake_problem = wake_problem
 
     def client_online(
         self,
@@ -294,6 +298,7 @@ class HoldManager:
         wakeable: bool,
         now: float,
         hold_status: dict[str, Any] | None = None,
+        wake_problem: str = "",
     ) -> None:
         """A hold PC connected. ``hold_status`` is the hold it says it is running, if any."""
         key = client_key(gamertag)
@@ -310,6 +315,7 @@ class HoldManager:
         client.healthy = healthy
         client.afk_enabled = afk_enabled
         client.wakeable = wakeable
+        client.wake_problem = wake_problem
         if client.busy_hold is None:
             client.idle_since = now
 

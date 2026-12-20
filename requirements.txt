@@ -13,6 +13,7 @@ keyboard
 pynput
 vgamepad
 pyuac
+pystray
 requests
 packaging
 pyinstaller

@@ -495,6 +495,18 @@ class ShieldingTests(ServerTestCase):
         self.assertEqual([name for name, _ in pc.events if name in ("hold_end", "shutdown_client")], ["hold_end", "shutdown_client"])
         await bot.wait_for("hold_update", lambda data: data["state"] == "done")
 
+    async def test_a_wake_on_lan_problem_reaches_the_controller_and_is_remembered(self) -> None:
+        controller = await self.controller()
+        pc = await self.hold_pc(wol_problem="Fast Startup is still on")
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["wake_problem"] == "Fast Startup is still on")
+        with open(self.registry_path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["clients"][0]["wake_problem"], "Fast Startup is still on")
+        # The next connection without a problem clears it.
+        await pc.close()
+        await controller.wait_for("hold_state", lambda data: data["pool"] and not data["pool"][0]["online"])
+        await self.hold_pc()
+        await controller.wait_for("hold_state", lambda data: data["pool"] and data["pool"][0]["online"] and not data["pool"][0]["wake_problem"])
+
     async def test_holds_switch_and_attention_flag(self) -> None:
         controller = await self.controller()
         pc = await self.hold_pc()

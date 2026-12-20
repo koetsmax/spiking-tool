@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import traceback
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 import socketio
@@ -40,6 +41,18 @@ logger = logging.getLogger(__name__)
 ClientState = ClientSessionState
 
 
+@dataclass
+class ClientLifecycle:
+    """How the rest of the client (the tray icon) asks for a clean exit.
+
+    ``register_client_handlers`` fills in ``request_shutdown``; ``exit_hooks`` run just
+    before the process ends.
+    """
+
+    request_shutdown: Optional[Callable[[str], Awaitable[None]]] = None
+    exit_hooks: list[Callable[[], None]] = field(default_factory=list)
+
+
 def register_client_handlers(
     sio: socketio.AsyncClient,
     client_name: str,
@@ -50,6 +63,7 @@ def register_client_handlers(
     *,
     gamertag: str = "",
     invite_accept: Optional[str] = None,
+    lifecycle: Optional[ClientLifecycle] = None,
 ) -> tuple[ClientSessionState, PeriodicCheckRunner, Optional[HoldRunner]]:
     """
     Wire the client to the server.
@@ -217,8 +231,8 @@ def register_client_handlers(
         ", ".join(periodic_checks.check_ids),
     )
 
-    async def shutdown(_data=None) -> None:
-        client_log("Shutdown requested from controller", "INFO")
+    async def shutdown(source: str = "the controller") -> None:
+        client_log(f"Shutdown requested from {source}", "INFO")
         if in_hold():
             # Do not leave the account on someone's ship when the client is killed mid-hold.
             client_log("[Hold] Client killed during a hold — closing the game", "WARNING")
@@ -231,7 +245,16 @@ def register_client_handlers(
         await periodic_checks.stop()
         await anti_afk_manager.stop()
         connection.stop()
+        if lifecycle is not None:
+            for hook in lifecycle.exit_hooks:
+                try:
+                    hook()
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception("Exit hook failed")
         os._exit(0)
+
+    if lifecycle is not None:
+        lifecycle.request_shutdown = shutdown
 
     @sio.event()
     async def shutdown_client(data=None):

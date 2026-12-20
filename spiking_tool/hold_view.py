@@ -122,6 +122,13 @@ def build_rows(snapshot: Any) -> list[HoldRow]:
         else:
             state, level = "Ready", "ok"
 
+        # A PC that cannot be woken still works while it is on, so this is a note, not a state.
+        wake_problem = str(entry.get("wake_problem") or "")
+        if wake_problem and not detail and hold is None:
+            detail = f"Wake-on-LAN problem: {wake_problem}"
+            if level in ("idle", "ok"):
+                level = "warn"
+
         if hold is None and not entry.get("busy_hold"):
             if online:
                 actions.append(ACTION_SHUTDOWN)

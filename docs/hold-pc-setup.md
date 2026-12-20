@@ -25,19 +25,40 @@ sets the starting value.
 
 1. Automatic sign-in: run Sysinternals **Autologon**, enter the account's password once. It is
    stored encrypted. Without this the PC stops at the sign-in screen and nothing can run.
-2. `.\scripts\install_startup.ps1 -ClientPath C:\path\to\client.exe` registers a task that starts
-   the client with administrator rights 30 seconds after sign-in. The program's folder must
-   contain `config.toml` and `img\`.
+2. Start `client.exe` once by hand and answer Yes to the one UAC prompt. The client then
+   registers the scheduled task `SpikingToolClient` itself. From then on it starts with
+   administrator rights without a prompt, both when you double-click it and, on a PC with a
+   `gamertag`, 30 seconds after sign-in. The program's folder must contain `config.toml` and
+   `img\`. If the program is moved, the next start asks once more and corrects the task.
+   (`scripts\install_startup.ps1` does the same by hand and is only needed when the client
+   runs from source through `run_client_admin.bat`.)
 3. `.\scripts\hold_pc_settings.ps1` switches off sleep, hibernate, Fast Startup, the screensaver
    and display power-off, and turns on Wake on Magic Packet on the wired adapter.
+
+Optional `config.toml` keys for this: `start_at_logon = true/false` overrides whether the
+client starts at sign-in (default: only with a `gamertag`), and `startup_task = false` keeps
+the client away from Task Scheduler altogether (every start then asks for permission again).
+
+The client has no window. It shows an icon in the notification area (it may sit behind the
+`^` arrow): right-click it for **Quit client** and **Open logs folder**. Quit during a hold
+closes the game first so the account does not stay on someone's ship.
 
 Do not use Remote Desktop on a hold PC. Disconnecting an RDP session locks the console, and a
 locked session can neither be captured nor take key presses.
 
 ## 3. Wake-on-LAN
 
-1. Switch on Wake-on-LAN in the BIOS (often "Wake on LAN" or "Power on by PCI-E").
-2. Use wired Ethernet.
+1. Wake-on-LAN in the BIOS. On HP business PCs (the ProDesk 400 minis) the client does
+   this itself through HP's BIOS interface in Windows: it sets "Wake On LAN" to "Boot to
+   Hard Drive" (or "S5 Wake on LAN" to Enable on older models) and switches "S5 Maximum
+   Power Savings" off. BIOS changes take effect after the next restart. It cannot do this
+   when the BIOS has a setup password. On other makes, switch it on by hand (often "Wake
+   on LAN" or "Power on by PCI-E").
+2. Use wired Ethernet. The Windows side is set by the client itself every time it starts on
+   a PC with a `gamertag`: Wake on Magic Packet on the network adapter that reaches the
+   server, "allow this device to wake the computer", and Fast Startup off. What it cannot
+   fix (Wi-Fi, an adapter without magic packet support) shows in the controller's Holds tab
+   as "Wake-on-LAN problem: ...".
 3. Let the client connect to the server once. It reports its MAC address, and from then on
    the PC shows up in the controller's Holds tab even when it is off, with a Wake button.
 4. Shut the PC down and press **Wake** in the Holds tab. If it does not start, check the BIOS

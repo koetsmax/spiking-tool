@@ -88,6 +88,22 @@ class HoldViewTests(unittest.TestCase):
             self.assertEqual((self.rows[key].state, self.rows[key].actions), (state, actions), key)
         self.assertEqual(self.rows["foxtrot"].detail, "game did not reach the main menu in time")
 
+    def test_a_wake_problem_is_a_note_on_idle_rows(self) -> None:
+        problem = "Fast Startup is still on"
+        snapshot = {
+            "api_enabled": True,
+            "holds": SNAPSHOT["holds"],
+            "pool": [dict(entry, wake_problem=problem) for entry in SNAPSHOT["pool"]],
+        }
+        rows = {row.key: row for row in hold_view.build_rows(snapshot)}
+        self.assertEqual((rows["charlie"].state, rows["charlie"].detail, rows["charlie"].level), ("Ready", f"Wake-on-LAN problem: {problem}", "warn"))
+        self.assertEqual((rows["delta"].state, rows["delta"].detail), ("Off", f"Wake-on-LAN problem: {problem}"))
+        # A running hold and a more urgent message keep their own text.
+        self.assertEqual(rows["bravo"].detail, "Launching the game")
+        self.assertEqual(rows["foxtrot"].detail, "game did not reach the main menu in time")
+        # The counts do not change: the PC still works while it is on.
+        self.assertEqual(hold_view.summary_line(snapshot), hold_view.summary_line(SNAPSHOT))
+
     def test_held_names_and_summary(self) -> None:
         self.assertEqual(hold_view.held_client_names(SNAPSHOT), {"PC-alpha", "PC-bravo", "PC-kilo"})
         self.assertEqual(hold_view.summary_line(SNAPSHOT), "Hold API open  ·  2 running  ·  1 ready  ·  1 can be woken")
@@ -211,9 +227,7 @@ class ControllerWindowTests(unittest.TestCase):
         self.socket.sent.clear()
 
     def cell_text(self, row: int, column: int) -> str:
-        from PySide6.QtWidgets import QLabel
-
-        return self.window.holds_tab.table.cellWidget(row, column).findChild(QLabel).text()
+        return self.window.holds_tab.table.item(row, column).text()
 
     def buttons(self, row: int) -> dict:
         from PySide6.QtWidgets import QPushButton
@@ -232,6 +246,27 @@ class ControllerWindowTests(unittest.TestCase):
         self.assertEqual(list(self.buttons(3)), ["Wake", "Forget"])
         self.assertIn("2 running", self.window.holds_tab.summary_label.text())
         self.assertTrue(self.window.holds_tab.empty_label.isHidden())
+
+    def test_connection_state_is_shown(self) -> None:
+        label = self.window.connection_label
+        self.socket.handlers["connect"]()
+        self.assertIn("Connected to", label.text())
+        self.assertEqual(self.window.windowTitle(), "Spiking Tool — Controller")
+        self.socket.handlers["connect_error"]({"message": "invalid controller key"})
+        self.assertIn("Not connected", label.text())
+        self.assertIn("invalid controller key", label.text())
+        self.assertIn("not connected", self.window.windowTitle())
+        self.socket.handlers["disconnect"]()
+        self.assertEqual(label.property("state"), "offline")
+
+    def test_hold_buttons_are_never_clipped(self) -> None:
+        self.socket.handlers["hold_state"](SNAPSHOT)
+        self.window.resize(900, 480)
+        self.window.holds_tab._fit_columns()
+        table = self.window.holds_tab.table
+        for row in range(table.rowCount()):
+            needed = table.cellWidget(row, 5).property("neededWidth")
+            self.assertGreaterEqual(table.columnWidth(5), needed, f"row {row}")
 
     def test_held_clients_are_left_out_of_fleet_actions(self) -> None:
         self.assertEqual(self.window.client_manager.get_active_clients(), ["PC-alpha", "PC-charlie"])

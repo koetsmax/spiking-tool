@@ -25,7 +25,8 @@ class LoggingTab(QWidget):
         self._selected_client: str | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(8)
 
         title = QLabel("Client logs")
         title.setObjectName("sectionTitle")
@@ -36,8 +37,10 @@ class LoggingTab(QWidget):
 
         self.client_list = QListWidget()
         self.client_list.setObjectName("logClientList")
-        self.client_list.setMinimumWidth(120)
-        self.client_list.setMaximumWidth(200)
+        self.client_list.setMinimumWidth(160)
+        self.client_list.setMaximumWidth(320)
+        self.client_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.client_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.client_list.currentTextChanged.connect(self._on_client_selected)
         splitter.addWidget(self.client_list)
 
@@ -54,7 +57,8 @@ class LoggingTab(QWidget):
         splitter.addWidget(log_panel)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([140, 700])
+        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([210, 900])
 
     def sync_client_list(self, client_names: list[str]) -> None:
         current = self.client_list.currentItem()

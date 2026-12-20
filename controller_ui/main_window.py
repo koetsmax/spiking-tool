@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from controller_ui.client_columns import (
+    fit_client_rows,
     CLIENT_TABLE_COLUMNS,
     configure_client_table,
     populate_client_row,
@@ -53,8 +55,8 @@ class ControllerWindow(QMainWindow):
     def __init__(self, sio=None):
         super().__init__()
         self.setWindowTitle("Spiking Tool — Controller")
-        self.resize(960, 520)
-        self.setMinimumSize(720, 400)
+        self.resize(1280, 680)
+        self.setMinimumSize(860, 460)
 
         # Server URL and controller key come from controller.toml / environment (see controller_config).
         self.config = load_controller_config()
@@ -97,36 +99,41 @@ class ControllerWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root_layout = QHBoxLayout(central)
-        root_layout.setContentsMargins(12, 12, 12, 12)
+        root_layout.setContentsMargins(12, 8, 12, 8)
         root_layout.setSpacing(12)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
         root_layout.addWidget(splitter)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self._build_manual_tab(), "Manual")
-        self.tabs.addTab(self._build_automated_tab(), "Automated")
+        self.tabs.addTab(self._scrollable(self._build_manual_tab()), "Manual")
+        self.tabs.addTab(self._scrollable(self._build_automated_tab()), "Automated")
         self.logging_tab = LoggingTab(self.log_store)
         self.tabs.addTab(self.logging_tab, "Logging")
         self.holds_tab = HoldsTab(self)
         self.tabs.addTab(self.holds_tab, "Holds")
-        self.tabs.addTab(self._build_debug_tab(), "Debug")
-        self.tabs.setMinimumWidth(320)
+        self.tabs.addTab(self._scrollable(self._build_debug_tab()), "Debug")
+        # Every tab name stays readable: the side panel is never narrower than its tab bar.
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.setMinimumWidth(max(320, self.tabs.tabBar().sizeHint().width() + 8))
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
         splitter.addWidget(self.tabs)
 
         self.clients_panel = QFrame()
         self.clients_panel.setObjectName("clientsPanel")
         clients_layout = QVBoxLayout(self.clients_panel)
-        clients_layout.setContentsMargins(12, 12, 12, 12)
+        clients_layout.setContentsMargins(12, 10, 12, 12)
+        clients_layout.setSpacing(8)
 
         header_row = QWidget()
         header_layout = QHBoxLayout(header_row)
         header_layout.setContentsMargins(0, 0, 0, 0)
         header_layout.setSpacing(6)
         title = QLabel("Clients")
-        title.setObjectName("sectionTitle")
+        title.setObjectName("panelTitle")
         self.clients_count_label = QLabel("(0)")
         self.clients_count_label.setObjectName("clientsCount")
         header_layout.addWidget(title)
@@ -152,7 +159,58 @@ class ControllerWindow(QMainWindow):
         splitter.addWidget(self.clients_panel)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([340, 520])
+        splitter.setSizes([self.tabs.minimumWidth(), 820])
+        splitter.splitterMoved.connect(lambda *_args: self.schedule_row_fit())
+        self.client_table.horizontalHeader().sectionResized.connect(lambda *_args: self.schedule_row_fit())
+        # Row heights follow the wrapped status texts; many updates in a burst are fitted once.
+        self._row_fit_timer = QTimer(self)
+        self._row_fit_timer.setSingleShot(True)
+        self._row_fit_timer.setInterval(30)
+        self._row_fit_timer.timeout.connect(lambda: fit_client_rows(self.client_table, self.client_manager.clients))
+        self._build_status_bar()
+
+    def schedule_row_fit(self) -> None:
+        timer = getattr(self, "_row_fit_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.schedule_row_fit()
+
+    def _scrollable(self, page: QWidget) -> QScrollArea:
+        """A tab page that scrolls when the window is too short, instead of squeezing its controls."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        return area
+
+    def _build_status_bar(self) -> None:
+        bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
+        self.connection_label = QLabel()
+        self.connection_label.setObjectName("connectionState")
+        bar.addWidget(self.connection_label, 1)
+        self.set_connection_state("connecting")
+
+    def set_connection_state(self, state: str, detail: str = "") -> None:
+        """Show whether the controller reaches the server: "online", "offline" or "connecting"."""
+        url = self.config.url
+        text = {
+            "online": f"●  Connected to {url}",
+            "offline": f"●  Not connected to {url}",
+            "connecting": f"●  Connecting to {url}…",
+        }.get(state, state)
+        if detail:
+            text = f"{text}  ·  {detail}"
+        self.connection_label.setText(text)
+        if self.connection_label.property("state") != state:
+            self.connection_label.setProperty("state", state)
+            self.connection_label.style().unpolish(self.connection_label)
+            self.connection_label.style().polish(self.connection_label)
+        self.setWindowTitle("Spiking Tool — Controller" if state == "online" else "Spiking Tool — Controller (not connected)")
 
     def _sorted_client_names(self) -> list[str]:
         self.client_manager.sort_clients_by_name()
@@ -181,9 +239,10 @@ class ControllerWindow(QMainWindow):
     def _build_manual_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setContentsMargins(4, 10, 10, 10)
+        layout.setSpacing(8)
 
-        layout.addWidget(QLabel("Region"))
+        layout.addWidget(self._section_label("Region"))
         self.region_combo = QComboBox()
         self.region_combo.addItems(list(core_regions.keys()))
         self.region_combo.setCurrentText("US East - Washington DC (NY)")
@@ -218,7 +277,8 @@ class ControllerWindow(QMainWindow):
     def _build_automated_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setContentsMargins(4, 10, 10, 10)
+        layout.setSpacing(8)
 
         layout.addWidget(self._section_label("Desired port"))
         self.desired_port_mode_checkbox = QCheckBox("Desired port mode")
@@ -244,7 +304,7 @@ class ControllerWindow(QMainWindow):
         layout.addWidget(self._section_label("Status"))
         self.automation_status_label = QLabel(_AUTOMATION_WAITING_FOR_SERVER)
         self.automation_status_label.setWordWrap(True)
-        self.automation_status_label.setStyleSheet("color: #a6adc8;")
+        self.automation_status_label.setObjectName("hint")
         layout.addWidget(self.automation_status_label)
 
         layout.addStretch()
@@ -253,11 +313,12 @@ class ControllerWindow(QMainWindow):
     def _build_debug_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setContentsMargins(4, 10, 10, 10)
+        layout.setSpacing(8)
 
         layout.addWidget(self._section_label("Last action"))
         self.last_pressed_label = QLabel("Last pressed: None")
-        self.last_pressed_label.setStyleSheet("color: #a6adc8;")
+        self.last_pressed_label.setObjectName("hint")
         layout.addWidget(self.last_pressed_label)
 
         layout.addWidget(self._section_label("Display"))
@@ -270,6 +331,9 @@ class ControllerWindow(QMainWindow):
 
         layout.addWidget(self._section_label("Sail stagger (seconds)"))
         cooldown_form = QFormLayout()
+        cooldown_form.setContentsMargins(0, 0, 0, 0)
+        cooldown_form.setVerticalSpacing(6)
+        cooldown_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         for ship_type in ("Galleon", "Brigantine", "Sloop"):
             spin = QDoubleSpinBox()
             spin.setRange(0, 120)
@@ -293,7 +357,7 @@ class ControllerWindow(QMainWindow):
         sim_size_row = QWidget()
         sim_size_layout = QHBoxLayout(sim_size_row)
         sim_size_layout.setContentsMargins(0, 0, 0, 0)
-        sim_size_layout.setSpacing(6)
+        sim_size_layout.setSpacing(8)
         sim_size_label = QLabel("Match size (1-6)")
         self._sim_match_size_spin = QSpinBox()
         self._sim_match_size_spin.setRange(1, 6)

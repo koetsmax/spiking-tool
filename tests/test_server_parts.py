@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from unittest import mock
 
-from spiking_tool import wol
+from spiking_tool import server_config, wol
 from spiking_tool.registry import ClientRegistry
 from spiking_tool.server_config import ServerConfig, keys_match, parse_hold_api_keys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class WakeOnLanTests(unittest.TestCase):
@@ -163,10 +165,34 @@ class ConfigTests(unittest.TestCase):
         config = ServerConfig.from_env({})
         self.assertEqual((config.host, config.port), ("0.0.0.0", 5000))
         self.assertEqual((config.controller_key, config.client_key, config.require_client_key, config.hold_api_keys), ("", "", False, {}))
-        self.assertEqual(config.fleet_state_path, "")
+        # Without REGISTRY_PATH the state is kept in a data folder beside server.py, not in /data.
+        self.assertEqual(config.registry_path, os.path.join(server_config.DEFAULT_STATE_DIR, "clients.json"))
+        self.assertEqual(config.fleet_state_path, os.path.join(server_config.DEFAULT_STATE_DIR, "fleet.json"))
+        self.assertEqual(os.path.dirname(server_config.DEFAULT_STATE_DIR), ROOT)
         with self.assertLogs("spiking_tool.server_config", level="WARNING") as logs:
-            config.log_summary()
+            ServerConfig().log_summary()
         self.assertTrue(any("fleet settings" in line for line in logs.output))
+
+    def test_a_path_that_cannot_be_written_falls_back_to_the_default_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            blocker = os.path.join(folder, "not-a-folder")
+            with open(blocker, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            unusable = os.path.join(blocker, "clients.json")
+            fallback_dir = os.path.join(folder, "data")
+            with mock.patch.object(server_config, "DEFAULT_STATE_DIR", fallback_dir):
+                with self.assertLogs("spiking_tool.server_config", level="WARNING") as logs:
+                    config = ServerConfig.from_env({"REGISTRY_PATH": unusable}).with_writable_paths()
+                self.assertEqual(config.registry_path, os.path.join(fallback_dir, "clients.json"))
+                self.assertEqual(config.fleet_state_path, os.path.join(fallback_dir, "fleet.json"))
+                self.assertTrue(os.path.isdir(fallback_dir))
+                self.assertTrue(any("remove REGISTRY_PATH from .env" in line for line in logs.output))
+
+                # A usable path is left alone, and its folder is created.
+                usable = os.path.join(folder, "state", "clients.json")
+                kept = ServerConfig.from_env({"REGISTRY_PATH": usable}).with_writable_paths()
+                self.assertEqual(kept.registry_path, usable)
+                self.assertTrue(os.path.isdir(os.path.join(folder, "state")))
 
 
 if __name__ == "__main__":
