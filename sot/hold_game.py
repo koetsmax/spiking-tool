@@ -33,6 +33,7 @@ class SotHoldGame:
         acceptor: InviteAcceptor,
         remembered_portspike: Callable[[], bool],
         log: Callable[[str, str], None],
+        before_display_check: Optional[Callable[[], None]] = None,
     ) -> None:
         self.gamertag = gamertag
         self._sio = sio
@@ -43,6 +44,7 @@ class SotHoldGame:
         self._acceptor = acceptor
         self._remembered_portspike = remembered_portspike
         self._log = log
+        self._before_display_check = before_display_check
         self._joined = False
 
     def note_join(self) -> None:
@@ -50,6 +52,13 @@ class SotHoldGame:
         self._joined = True
 
     async def check_display(self) -> tuple[bool, str]:
+        if self._before_display_check is not None:
+            # Bring the virtual display in order first (main display, size); the game is
+            # still closed at this point, so the layout may change.
+            try:
+                await asyncio.to_thread(self._before_display_check)
+            except Exception as error:  # pylint: disable=broad-except
+                self._log(f"[Hold] Preparing the display failed: {error}", "WARNING")
         return await asyncio.to_thread(check_display)
 
     async def boot_to_menu(self, on_step: Callable[[str], None]) -> None:

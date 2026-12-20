@@ -70,7 +70,8 @@ Remote Desktop can be used to look at a hold PC. Closing a Remote Desktop sessio
 leaves the desktop disconnected, where nothing can be captured and the game gets no input.
 The client notices that within a few seconds and hands the desktop back to the PC's own
 screen (`tscon ... /dest:console`), with the log line `Remote Desktop was closed; the desktop
-is back on this PC's own screen`. The desktop is then unlocked on the PC's own (virtual)
+is back on this PC's own screen`. If Windows refuses the first try, it tries again after a
+few seconds. A screen that cannot be captured for those seconds does not end a running hold. The desktop is then unlocked on the PC's own (virtual)
 screen, which is what a hold PC needs. `keep_console_session = false` switches this off.
 While a Remote Desktop session is open the game runs on the visitor's screen, so do not
 connect during a hold unless you have to.
@@ -131,13 +132,16 @@ Virtual Display Driver:
 - the device is switched off (this can happen after a restart): it switches it on,
 - `C:\VirtualDisplayDriver\vdd_settings.xml` asks for no monitor or has no 1920x1080 mode:
   it corrects the file and restarts the device,
-- the virtual screen has another size: it sets 1920x1080.
+- the virtual screen has another size: it sets 1920x1080,
+- another screen is the main display (a PC without a monitor still shows a 1024x768 screen
+  from its graphics card): it makes the virtual screen the main display. The game opens on
+  the main display and screen matching captures only that one. This is done while the game
+  is closed, at client start and at the start of every hold.
 
 The log lines start with `Virtual display:`. What it cannot fix shows in the Holds tab as
 "Not ready to run unattended: ...". The screen itself can only be checked while the desktop
 is on the PC, so during a Remote Desktop visit that part waits until the session is closed.
-The GPU in `vdd_settings.xml` can stay on `default` on a PC with one graphics card. With no
-monitor attached the virtual screen is the only one, so it is the main display by itself.
+The GPU in `vdd_settings.xml` can stay on `default` on a PC with one graphics card.
 `virtual_display = false` in `config.toml` keeps the client away from the driver.
 
 `.\scripts\setup_virtual_display.ps1 -Status` shows what Windows sees; the script's install

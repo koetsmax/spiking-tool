@@ -33,6 +33,8 @@ LOADING_BAR_WIDTH_FRACTION = 0.7
 LOADING_BAR_BOTTOM_INSET_FRACTION = 0.02
 PROMO_VIDEO_SKIP_SECONDS = 30.0
 PROMO_VIDEO_ESC_GAP_SECONDS = 0.5
+# A failed screen grab is logged at most this often; the same failure repeats on every poll.
+GRAB_FAILURE_LOG_SECONDS = 15.0
 TARGET_CLIENT_WIDTH = 800
 TARGET_CLIENT_HEIGHT = 600
 
@@ -395,6 +397,18 @@ class GameScreenMatcher:
         screen_left, screen_top = win32gui.ClientToScreen(hwnd, (left, top))  # pylint: disable=c-extension-no-member
         return (screen_left, screen_top, width, height)
 
+    def _grab_failed(self, error: OSError) -> None:
+        """
+        The screen could not be captured. That happens for a moment when the desktop changes
+        hands (a Remote Desktop session opening or closing, a display mode change), so it
+        counts as "not on screen" and the caller's next poll tries again, instead of an
+        error that ends whatever is running.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_grab_failure_logged_at", -GRAB_FAILURE_LOG_SECONDS) >= GRAB_FAILURE_LOG_SECONDS:
+            self._grab_failure_logged_at = now
+            logger.warning("The screen cannot be captured right now (%s); treating images as not visible until it can", error)
+
     def locate_in_game(self, image_path: str, confidence: float = IMAGE_CONFIDENCE):
         region = self.get_game_client_region()
         kwargs: dict = {"confidence": confidence}
@@ -409,6 +423,9 @@ class GameScreenMatcher:
                 region,
             )
             return None
+        except OSError as error:
+            self._grab_failed(error)
+            return None
 
     def screen_visible(self, image_path: str, confidence: float = IMAGE_CONFIDENCE) -> bool:
         try:
@@ -422,6 +439,9 @@ class GameScreenMatcher:
             return pyautogui.locateOnScreen(image_path, confidence=confidence)
         except ValueError:
             logger.warning("Template %s does not fit the desktop screen", image_path)
+            return None
+        except OSError as error:
+            self._grab_failed(error)
             return None
 
     def screen_visible_on_desktop(self, image_path: str, confidence: float = IMAGE_CONFIDENCE) -> bool:

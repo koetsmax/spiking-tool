@@ -57,6 +57,8 @@ class ClientLifecycle:
     exit_hooks: list[Callable[[], None]] = field(default_factory=list)
     # True while a hold is running (ending the client then closes the game first).
     in_hold: Optional[Callable[[], bool]] = None
+    # Filled in on a hold PC: bring the virtual display in order (run before every hold).
+    prepare_display: Optional[Callable[[], None]] = None
     # Filled in on a hold PC: check the screen again and tell the server the result.
     report_display_health: Optional[Callable[[], Awaitable[None]]] = None
 
@@ -189,6 +191,7 @@ def register_client_handlers(
             acceptor=InviteAcceptor(invite_accept, log=client_log),
             remembered_portspike=lambda: state.portspike,
             log=client_log,
+            before_display_check=lambda: lifecycle.prepare_display() if lifecycle is not None and lifecycle.prepare_display is not None else None,
         )
 
         async def emit_hold_event(event: str, data: dict) -> bool:

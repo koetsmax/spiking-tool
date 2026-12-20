@@ -383,7 +383,13 @@ async def main():
     def prepare_display() -> None:
         """Install or repair the virtual display (unless switched off), then test the screen."""
         if config.get("virtual_display") is not False:
-            result = ensure_virtual_display(spike_tool_temp, remote_session=is_remote_session())
+            # The main display is not moved under a running game: its window would be left
+            # on the wrong screen. The next hold starts with the game closed and corrects it.
+            result = ensure_virtual_display(
+                spike_tool_temp,
+                remote_session=is_remote_session(),
+                change_layout=not automation.screen.sotgame_running(),
+            )
             unattended["display"] = result.problem
             for change in result.changes:
                 logger.info("Virtual display: %s", change)
@@ -409,6 +415,8 @@ async def main():
     if gamertag:
         await asyncio.to_thread(prepare_auto_signin)
         await asyncio.to_thread(prepare_display)
+        # Every hold starts by looking at the display again, with the game still closed.
+        lifecycle.prepare_display = prepare_display
         if config.get("keep_console_session") is not False:
             loop = asyncio.get_running_loop()
             keeper = ConsoleSessionKeeper(on_restored=lambda: asyncio.run_coroutine_threadsafe(after_console_restore(), loop))

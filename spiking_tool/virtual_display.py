@@ -11,7 +11,10 @@ itself at every start, because it runs with administrator rights anyway:
   - the device is switched off, which can happen after a restart: switch it on,
   - its settings file asks for no monitor, or has no 1920x1080 mode: correct the file and
     restart the device,
-  - the virtual screen runs at another size: set it to 1920x1080.
+  - the virtual screen runs at another size: set it to 1920x1080,
+  - another screen is the main display (a PC without a monitor still has a 1024x768 one
+    from its graphics card): make the virtual screen the main display, because the game
+    opens on the main display and that is also the one screen matching captures.
 
 The screen itself can only be looked at while the desktop is on the PC. During a Remote
 Desktop visit Windows shows the visitor's screen instead, so that part waits until the
@@ -242,6 +245,47 @@ def set_screen_size(device: str, width: int, height: int) -> str:
     return f"Windows refused the change (code {result})"
 
 
+def set_primary_screen(device: str) -> str:
+    """Make one display the main display. Empty when it worked, otherwise why not.
+
+    The main display is the one at position (0, 0), so every display moves by the same
+    amount: the layout stays as it was and the chosen display lands on the origin.
+    """
+    import win32api
+    import win32con
+
+    attached = 0x00000001  # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+    dm_position = 0x00000020
+    cds_update_registry, cds_set_primary, cds_noreset = 0x00000001, 0x00000010, 0x10000000
+
+    target = win32api.EnumDisplaySettings(device, win32con.ENUM_CURRENT_SETTINGS)
+    offset_x, offset_y = int(target.Position_x), int(target.Position_y)
+    devices = [device]
+    index = 0
+    while True:
+        try:
+            adapter = win32api.EnumDisplayDevices(None, index)
+        except win32api.error:
+            break
+        index += 1
+        if adapter.DeviceName and adapter.StateFlags & attached and adapter.DeviceName != device:
+            devices.append(adapter.DeviceName)
+    # The new main display first, the rest after it; nothing changes until the last call.
+    for name in devices:
+        mode = win32api.EnumDisplaySettings(name, win32con.ENUM_CURRENT_SETTINGS)
+        mode.Position_x = int(mode.Position_x) - offset_x
+        mode.Position_y = int(mode.Position_y) - offset_y
+        mode.Fields = dm_position
+        flags = cds_update_registry | cds_noreset | (cds_set_primary if name == device else 0)
+        result = win32api.ChangeDisplaySettingsEx(name, mode, flags)
+        if result != win32con.DISP_CHANGE_SUCCESSFUL:
+            return f"Windows refused the new position of {name} (code {result})"
+    result = win32api.ChangeDisplaySettingsEx(None, None, 0)
+    if result != win32con.DISP_CHANGE_SUCCESSFUL:
+        return f"Windows refused to apply the new layout (code {result})"
+    return ""
+
+
 # ------------------------------------------------------------------ settings file
 
 
@@ -352,11 +396,17 @@ def _device_problem(device: dict[str, Any]) -> str:
 def check_screens(
     read: Callable[[], list[Screen]],
     resize: Callable[[str, int, int], str],
+    make_primary: Callable[[str], str],
     *,
+    change_layout: bool = True,
     wait_seconds: float = 0.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> DisplaySetup:
-    """Look at the screens Windows uses and bring the virtual one to 1920x1080."""
+    """Look at the screens Windows uses; make the virtual one 1920x1080 and the main display.
+
+    With ``change_layout`` off nothing is changed, only reported: moving the main display
+    under a running game leaves its window on the wrong screen.
+    """
     deadline = wait_seconds
     while True:
         screens = read()
@@ -365,30 +415,51 @@ def check_screens(
             break
         sleep(1.0)
         deadline -= 1.0
-    listing = "; ".join(screen.describe() for screen in screens) or "none"
+
+    def listing(current: list[Screen]) -> str:
+        return "; ".join(screen.describe() for screen in current) or "none"
+
     if not virtual:
         if screens:
             # A real monitor is attached; the screen can be captured without the virtual one.
-            return DisplaySetup(notes=(f"Windows is not using the virtual screen (screens in use: {listing})",))
+            return DisplaySetup(notes=(f"Windows is not using the virtual screen (screens in use: {listing(screens)})",))
         return DisplaySetup(problem="the virtual display driver is installed, but Windows shows no screen from it (a restart of the PC may be needed)")
     screen = virtual[0]
-    if (screen.width, screen.height) == (TARGET_WIDTH, TARGET_HEIGHT):
-        return DisplaySetup(notes=(f"screens in use: {listing}",))
-    failure = resize(screen.device, TARGET_WIDTH, TARGET_HEIGHT)
-    if failure:
-        return DisplaySetup(problem=f"the virtual screen is {screen.width}x{screen.height} and could not be set to {TARGET_WIDTH}x{TARGET_HEIGHT} ({failure})")
-    return DisplaySetup(changes=(f"set the virtual screen from {screen.width}x{screen.height} to {TARGET_WIDTH}x{TARGET_HEIGHT}",))
+    changes: list[str] = []
+    if not change_layout:
+        if (screen.width, screen.height) != (TARGET_WIDTH, TARGET_HEIGHT) or not screen.primary:
+            return DisplaySetup(notes=(f"the screen layout is corrected once the game is closed (screens in use: {listing(screens)})",))
+        return DisplaySetup(notes=(f"screens in use: {listing(screens)}",))
+    if (screen.width, screen.height) != (TARGET_WIDTH, TARGET_HEIGHT):
+        failure = resize(screen.device, TARGET_WIDTH, TARGET_HEIGHT)
+        if failure:
+            return DisplaySetup(problem=f"the virtual screen is {screen.width}x{screen.height} and could not be set to {TARGET_WIDTH}x{TARGET_HEIGHT} ({failure})")
+        changes.append(f"set the virtual screen from {screen.width}x{screen.height} to {TARGET_WIDTH}x{TARGET_HEIGHT}")
+    if not screen.primary:
+        before = listing(screens)
+        failure = make_primary(screen.device)
+        screens = read()
+        now_primary = any(current.is_virtual and current.primary for current in screens)
+        if failure or not now_primary:
+            return DisplaySetup(
+                problem=f"the virtual screen is not the main display and could not be made it ({failure or 'Windows kept the old one'}); screens in use: {before}",
+                changes=tuple(changes),
+            )
+        changes.append(f"made the virtual screen the main display (it was: {before})")
+    return DisplaySetup(changes=tuple(changes), notes=(f"screens in use: {listing(read() if changes else screens)}",))
 
 
 def ensure_virtual_display(
     work_dir: str,
     *,
     remote_session: bool = False,
+    change_layout: bool = True,
     run: Optional[Callable[[str, dict[str, str]], tuple[Any, str]]] = None,
     fetch: Callable[[str], str] = fetch_packages,
     fix_settings: Callable[[str], list[str]] = _fix_settings_file,
     read: Callable[[], list[Screen]] = read_screens,
     resize: Callable[[str, int, int], str] = set_screen_size,
+    make_primary: Callable[[str], str] = set_primary_screen,
     sleep: Callable[[float], None] = time.sleep,
 ) -> DisplaySetup:
     """Install, switch on and check the virtual display. Never raises."""
@@ -456,7 +527,7 @@ def ensure_virtual_display(
         if remote_session:
             notes.append("connected through Remote Desktop, so the virtual screen itself is checked once the desktop is back on this PC")
             return finish()
-        screens = check_screens(read, resize, wait_seconds=SCREEN_WAIT_SECONDS if changed_device else 0.0, sleep=sleep)
+        screens = check_screens(read, resize, make_primary, change_layout=change_layout, wait_seconds=SCREEN_WAIT_SECONDS if changed_device else 0.0, sleep=sleep)
         changes.extend(screens.changes)
         notes.extend(screens.notes)
         return finish(screens.problem)

@@ -390,12 +390,13 @@ class AutoSignInTests(unittest.TestCase):
 class ConsoleSessionTests(unittest.TestCase):
     def keeper(self, state, *, reconnect=lambda session: (True, ""), restored=None):
         self.reconnected: list[int] = []
+        self.state = state
 
         def do_reconnect(session: int):
             self.reconnected.append(session)
             return reconnect(session)
 
-        return console_session.ConsoleSessionKeeper(on_restored=restored, read_state=lambda: state, read_session=lambda: 3, reconnect=do_reconnect)
+        return console_session.ConsoleSessionKeeper(on_restored=restored, read_state=lambda: self.state, read_session=lambda: 3, reconnect=do_reconnect)
 
     def test_an_active_session_is_left_alone(self) -> None:
         self.assertEqual(self.keeper(console_session.WTS_ACTIVE).check_once(), "ok")
@@ -405,22 +406,51 @@ class ConsoleSessionTests(unittest.TestCase):
     def test_a_disconnected_session_goes_back_to_the_console(self) -> None:
         told: list[str] = []
         keeper = self.keeper(console_session.WTS_DISCONNECTED, restored=lambda: told.append("restored"))
+        # The first look only notes it: a session reads "disconnected" for a moment while
+        # Remote Desktop is still connecting.
+        self.assertEqual(keeper.check_once(), "pending")
+        self.assertEqual(keeper.next_wait("pending"), console_session.CONFIRM_SECONDS)
+        self.assertEqual(self.reconnected, [])
         self.assertEqual(keeper.check_once(), "restored")
         self.assertEqual((self.reconnected, told), ([3], ["restored"]))
 
-    def test_a_failed_hand_back_is_reported_and_does_not_raise(self) -> None:
+    def test_a_session_that_was_only_changing_hands_is_left_alone(self) -> None:
+        keeper = self.keeper(console_session.WTS_DISCONNECTED)
+        self.assertEqual(keeper.check_once(), "pending")
+        self.state = console_session.WTS_ACTIVE  # Remote Desktop finished connecting
+        self.assertEqual(keeper.check_once(), "ok")
+        self.state = console_session.WTS_DISCONNECTED
+        self.assertEqual(keeper.check_once(), "pending")
+        self.assertEqual(self.reconnected, [])
+
+    def test_a_failed_hand_back_is_retried_soon_and_does_not_raise(self) -> None:
         told: list[str] = []
-        keeper = self.keeper(console_session.WTS_DISCONNECTED, reconnect=lambda session: (False, "Access is denied"), restored=lambda: told.append("x"))
+        answers = [(False, "Error [6]:The handle is invalid."), (False, "Error [6]:The handle is invalid."), (True, "")]
+        keeper = self.keeper(console_session.WTS_DISCONNECTED, reconnect=lambda session: answers.pop(0), restored=lambda: told.append("x"))
+        self.assertEqual(keeper.check_once(), "pending")
         with self.assertLogs("spiking_tool.console_session", level="WARNING") as logs:
             self.assertEqual(keeper.check_once(), "failed")
-        self.assertIn("Access is denied", logs.output[0])
+        self.assertIn("handle is invalid", logs.output[0])
+        self.assertEqual(keeper.next_wait("failed"), console_session.RETRY_SECONDS)
+        self.assertEqual(keeper.check_once(), "failed")  # the second failure in a row is not logged again
+        self.assertEqual(keeper.next_wait("failed"), console_session.RETRY_SECONDS * 2)
         self.assertEqual(told, [])
+        with self.assertLogs("spiking_tool.console_session", level="INFO") as logs:
+            self.assertEqual(keeper.check_once(), "restored")
+        self.assertIn("after 2 failed tries", logs.output[0])
+        self.assertEqual((told, self.reconnected), (["x"], [3, 3, 3]))
+        self.assertEqual(keeper.next_wait("restored"), console_session.POLL_SECONDS)
 
         def explode(_session):
             raise OSError("tscon.exe not found")
 
+        keeper = self.keeper(console_session.WTS_DISCONNECTED, reconnect=explode)
+        keeper.check_once()
         with self.assertLogs("spiking_tool.console_session", level="WARNING"):
-            self.assertEqual(self.keeper(console_session.WTS_DISCONNECTED, reconnect=explode).check_once(), "failed")
+            self.assertEqual(keeper.check_once(), "failed")
+        for _ in range(12):
+            keeper._failures += 1
+        self.assertEqual(keeper.next_wait("failed"), console_session.MAX_RETRY_SECONDS)
 
 
 SETTINGS = """<?xml version='1.0' encoding='utf-8'?>
@@ -444,11 +474,15 @@ REAL = Screen(device=r"\\.\DISPLAY1", adapter="Intel(R) UHD Graphics 630", monit
 
 
 class VirtualDisplayTests(unittest.TestCase):
+    primary_fails = False
+
     def run_setup(self, answers: dict, *, screens=(VIRTUAL,), remote=False, fetch=None, fixes=()):
         """ensure_virtual_display with stand-ins; ``answers`` maps a script action to its report."""
         self.actions: list[str] = []
         self.resized: list[tuple] = []
+        self.made_primary: list[str] = []
         screens = list(screens)
+        self.screens = screens
 
         def run(_script, env):
             action = env["SPIKING_TOOL_VDD_ACTION"]
@@ -460,6 +494,13 @@ class VirtualDisplayTests(unittest.TestCase):
             self.resized.append((device, width, height))
             return ""
 
+        def make_primary(device):
+            self.made_primary.append(device)
+            if self.primary_fails:
+                return "Windows refused the new position (code -1)"
+            screens[:] = [Screen(s.device, s.adapter, s.monitor, s.monitor_id, s.device == device, s.width, s.height) for s in screens]
+            return ""
+
         def no_download(_work_dir):
             raise AssertionError("must not download")
 
@@ -469,8 +510,9 @@ class VirtualDisplayTests(unittest.TestCase):
             run=run,
             fetch=fetch or no_download,
             fix_settings=lambda _path: list(fixes),
-            read=lambda: screens,
+            read=lambda: list(screens),
             resize=resize,
+            make_primary=make_primary,
             sleep=lambda _seconds: None,
         )
 
@@ -534,6 +576,35 @@ class VirtualDisplayTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(self.resized, [(r"\\.\DISPLAY5", 1920, 1080)])
         self.assertIn("from 800x600 to 1920x1080", result.changes[0])
+
+    def test_the_virtual_screen_becomes_the_main_display(self) -> None:
+        # What a PC without a monitor shows: the graphics card's own 1024x768 screen is main.
+        ghost = Screen(device=r"\\.\DISPLAY1", adapter="Intel(R) UHD Graphics 630", primary=True, width=1024, height=768)
+        second = Screen(device=r"\\.\DISPLAY5", adapter="Virtual Display Driver", primary=False, width=1920, height=1080)
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[ghost, second])
+        self.assertTrue(result.ok)
+        self.assertEqual(self.made_primary, [r"\\.\DISPLAY5"])
+        self.assertIn("made the virtual screen the main display", result.changes[0])
+        self.assertIn("Intel(R) UHD Graphics 630 1024x768 (main)", result.changes[0])
+        self.assertIn("Virtual Display Driver 1920x1080 (main)", result.notes[0])
+        # Already the main display: nothing to do.
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=self.screens)
+        self.assertEqual((result.changes, self.made_primary), ((), []))
+
+    def test_the_layout_is_left_alone_while_the_game_runs(self) -> None:
+        ghost = Screen(device=r"\\.\DISPLAY1", adapter="Intel(R) UHD Graphics 630", primary=True, width=1024, height=768)
+        second = Screen(device=r"\\.\DISPLAY5", adapter="Virtual Display Driver", primary=False, width=800, height=600)
+        result = virtual_display.check_screens(lambda: [ghost, second], lambda *_: self.fail("resized"), lambda _device: self.fail("moved"), change_layout=False)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.changes, ())
+        self.assertIn("once the game is closed", result.notes[0])
+
+    def test_a_main_display_that_cannot_be_changed_is_a_problem(self) -> None:
+        self.primary_fails = True
+        ghost = Screen(device=r"\\.\DISPLAY1", adapter="Intel(R) UHD Graphics 630", primary=True, width=1024, height=768)
+        second = Screen(device=r"\\.\DISPLAY5", adapter="Virtual Display Driver", primary=False, width=1920, height=1080)
+        result = self.run_setup({"status": self.report(DEVICE_OK)}, screens=[ghost, second])
+        self.assertIn("not the main display", result.problem)
 
     def test_no_virtual_screen(self) -> None:
         # Nothing on screen at all: the driver is there but gives no picture.

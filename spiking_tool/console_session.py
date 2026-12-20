@@ -3,8 +3,9 @@
 When a Remote Desktop session is closed, Windows leaves the desktop "disconnected": nothing
 is drawn, so the screen cannot be captured and the game gets no input. The usual fix is to
 hand the session back to the PC's own screen (the console) with ``tscon``, which this does
-by itself: it looks at the session's state every few seconds and, when it finds it
-disconnected, reconnects it to the console. With that, Remote Desktop can be used on a hold
+by itself: it looks at the session's state every two seconds and, when it finds it
+disconnected twice in a row, reconnects it to the console. A try that fails is repeated
+after a few seconds. With that, Remote Desktop can be used on a hold
 PC to look at it, and the PC carries on when the window is closed.
 
 Handing the session back also unlocks it on the PC's own screen, which is what a hold PC
@@ -29,9 +30,13 @@ _WTS_CURRENT_SESSION = 0xFFFFFFFF
 _SM_REMOTESESSION = 0x1000
 _CREATE_NO_WINDOW = 0x08000000
 
-POLL_SECONDS = 5.0
-# After a failed hand-over, wait this long before trying again (and logging again).
-RETRY_SECONDS = 60.0
+POLL_SECONDS = 2.0
+# After a failed hand-back the next try comes quickly; the wait doubles up to the maximum.
+RETRY_SECONDS = 3.0
+MAX_RETRY_SECONDS = 30.0
+# A session also reads "disconnected" for a moment while a Remote Desktop connection is
+# being set up. Only a session that is still disconnected on the next look is handed back.
+CONFIRM_SECONDS = 1.0
 
 
 def session_id() -> Optional[int]:
@@ -107,6 +112,8 @@ class ConsoleSessionKeeper:
         reconnect: Callable[[int], tuple[bool, str]] = reconnect_to_console,
         poll_seconds: float = POLL_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
+        max_retry_seconds: float = MAX_RETRY_SECONDS,
+        confirm_seconds: float = CONFIRM_SECONDS,
     ) -> None:
         self._on_restored = on_restored
         self._read_state = read_state
@@ -114,6 +121,10 @@ class ConsoleSessionKeeper:
         self._reconnect = reconnect
         self._poll_seconds = poll_seconds
         self._retry_seconds = retry_seconds
+        self._max_retry_seconds = max_retry_seconds
+        self._confirm_seconds = confirm_seconds
+        self._seen_disconnected = False
+        self._failures = 0
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -126,24 +137,29 @@ class ConsoleSessionKeeper:
         self._stop.set()
 
     def check_once(self) -> str:
-        """One look at the session: "ok", "restored", "failed" or "unknown". Never raises."""
+        """One look at the session: "ok", "pending", "restored", "failed" or "unknown". Never raises."""
         try:
             state = self._read_state()
-            if state is None:
-                return "unknown"
             if state != WTS_DISCONNECTED:
-                return "ok"
+                self._seen_disconnected = False
+                self._failures = 0
+                return "unknown" if state is None else "ok"
+            if not self._seen_disconnected:
+                self._seen_disconnected = True
+                return "pending"
             session = self._read_session()
             if session is None:
-                logger.warning("The desktop is disconnected, but its session number cannot be read; it stays disconnected")
+                self._failed("its session number cannot be read")
                 return "failed"
             worked, output = self._reconnect(session)
             if not worked:
-                logger.warning("The desktop is disconnected and could not be handed back to this PC's screen (tscon: %s)", output)
+                self._failed(f"tscon: {output}")
                 return "failed"
-            logger.info("Remote Desktop was closed; the desktop is back on this PC's own screen")
+            logger.info("Remote Desktop was closed; the desktop is back on this PC's own screen%s", f" (after {self._failures} failed tries)" if self._failures else "")
+            self._seen_disconnected = False
+            self._failures = 0
         except Exception as error:  # pylint: disable=broad-except
-            logger.warning("Could not check the desktop session (%s: %s)", type(error).__name__, error)
+            self._failed(f"{type(error).__name__}: {error}")
             return "failed"
         if self._on_restored is not None:
             try:
@@ -152,7 +168,20 @@ class ConsoleSessionKeeper:
                 logger.exception("Follow-up after returning to the console failed")
         return "restored"
 
+    def _failed(self, reason: str) -> None:
+        self._failures += 1
+        # The first failure of a row is worth a line; the retries after it are not.
+        log = logger.warning if self._failures == 1 or self._failures % 10 == 0 else logger.debug
+        log("The desktop is disconnected and could not be handed back to this PC's screen (%s); trying again shortly", reason)
+
+    def next_wait(self, result: str) -> float:
+        """How long to wait after ``check_once`` answered ``result``."""
+        if result == "pending":
+            return self._confirm_seconds
+        if result == "failed":
+            return min(self._max_retry_seconds, self._retry_seconds * 2 ** max(0, self._failures - 1))
+        return self._poll_seconds
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            result = self.check_once()
-            self._stop.wait(self._retry_seconds if result == "failed" else self._poll_seconds)
+            self._stop.wait(self.next_wait(self.check_once()))
