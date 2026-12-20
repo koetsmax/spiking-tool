@@ -32,7 +32,7 @@ from spiking_tool.win_console import disable_quick_edit, hide_console_window
 
 # YYYY.WW for the first build of an ISO week, YYYY.WW.Rev for every build after it. The tag
 # of a build is exactly this value. scripts/bump_version.py sets it.
-VERSION = "3.6.0"
+VERSION = "2026.51"
 RECONNECT_DELAY_SECONDS = 3
 # Before the first successful connection (a PC that has just booted may have no network yet).
 STARTUP_RETRY_DELAY_SECONDS = 10
