@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -63,6 +64,15 @@ MAX_LABEL_LENGTH = 200
 
 def iso_time(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+_GENERATION = re.compile(r"\bG(\d{1,2})\b", re.IGNORECASE)
+
+
+def pc_generation(name: str) -> int:
+    """The PC generation in a client name ("G6-SOT1" is 6, "G4-SOT2" is 4); 0 when the name has none."""
+    match = _GENERATION.search(name or "")
+    return int(match.group(1)) if match else 0
 
 
 def client_key(gamertag: str) -> str:
@@ -696,17 +706,20 @@ class HoldManager:
     # ----------------------------------------------------------- transitions
 
     def _assign(self, hold: Hold, now: float) -> bool:
-        candidates = [client for client in self.clients.values() if client.key not in hold.tried]
-        online = sorted((client for client in candidates if client.free_online), key=lambda c: c.key)
-        asleep = sorted((client for client in candidates if client.free_wakeable), key=lambda c: c.key)
-        if online:
-            client = online[0]
+        # The newest PC generation first, read from the client name (G6-SOT1 before G4-SOT1),
+        # also when that PC has to be woken while an older one is already on (Max's choice:
+        # the G6s are more powerful). Within a generation: one that is on before one that is
+        # off, then by gamertag.
+        candidates = sorted(
+            (client for client in self.clients.values() if client.key not in hold.tried and (client.free_online or client.free_wakeable)),
+            key=lambda c: (-pc_generation(c.name), not c.online, c.key),
+        )
+        if candidates:
+            client = candidates[0]
             self._reserve(hold, client)
-            self._start_on_client(hold, client, now)
-            return True
-        if asleep:
-            client = asleep[0]
-            self._reserve(hold, client)
+            if client.online:
+                self._start_on_client(hold, client, now)
+                return True
             client.woken_by_server = True
             hold.waiting_wake = True
             wake_at = self._wake(client, now)

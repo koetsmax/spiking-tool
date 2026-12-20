@@ -16,6 +16,10 @@ holds = true                        # allow holds from the first connection
 client_key = "..."                  # the server's CLIENT_KEY, once the server has one
 ```
 
+The server gives a hold to the newest PC generation first, and reads the generation from
+`name`: `G6-SOT1` goes before `G4-SOT1`, also when the G6 has to be woken while a G4 is already
+on. A name without `G<number>` comes last.
+
 A client without `gamertag` never takes part in holds. After the first connection the
 "Holds" tick box in the controller decides whether the PC is used; `holds` in the file only
 sets the starting value.

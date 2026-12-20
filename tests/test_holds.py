@@ -649,6 +649,47 @@ class WakeTests(unittest.TestCase):
         self.assertFalse(self.manager.forget_client("sleepy"))
 
 
+class PreferenceTests(unittest.TestCase):
+    """Which PC gets a hold: the newest generation in the client name first."""
+
+    def setUp(self) -> None:
+        self.manager = HoldManager(TIMINGS)
+
+    def request(self, request_id: str, now: float = 0.0) -> str:
+        self.assertTrue(self.manager.request(f"bot-{request_id}", request_id, "x", now)["accepted"])
+        return self.manager.holds[f"bot-{request_id}:{request_id}"].client_key
+
+    def test_a_g6_is_woken_although_a_g4_is_already_on(self) -> None:
+        online(self.manager, "Alpha", name="G4-SOT1")
+        self.manager.register_known_client("Zulu", name="G6-SOT1", holds_enabled=True, wakeable=True)
+        self.manager.drain()
+        self.assertEqual(self.request("r1"), "zulu")
+        effects = self.manager.drain()
+        self.assertEqual([effect.target for effect in effects if effect.kind == "wake"], ["zulu"])
+        self.assertEqual(client_events(effects, "hold_start"), [])
+        # With every G6 taken, the G4 that is on gets the next one.
+        self.assertEqual(self.request("r2"), "alpha")
+
+    def test_within_a_generation_a_pc_that_is_on_goes_first(self) -> None:
+        self.manager.register_known_client("Alpha", name="G6-SOT1", holds_enabled=True, wakeable=True)
+        online(self.manager, "Bravo", name="G6-SOT2")
+        online(self.manager, "Charlie", name="G4-SOT1")
+        self.assertEqual([self.request("r1"), self.request("r2"), self.request("r3")], ["bravo", "alpha", "charlie"])
+
+    def test_a_g6_that_does_not_wake_up_is_replaced_by_the_next_pc(self) -> None:
+        online(self.manager, "Alpha", name="G4-SOT1")
+        self.manager.register_known_client("Zulu", name="G6-SOT1", holds_enabled=True, wakeable=True)
+        self.request("r1")
+        self.manager.tick(240.0)
+        hold = self.manager.holds["bot-r1:r1"]
+        self.assertEqual((hold.state, hold.client_key, hold.attempt), ("booting", "alpha", 2))
+
+    def test_names_without_a_generation_keep_the_old_order(self) -> None:
+        self.manager.register_known_client("Alpha", name="HoldPC-1", holds_enabled=True, wakeable=True)
+        online(self.manager, "Bravo", name="HoldPC-2")
+        self.assertEqual([self.request("r1"), self.request("r2")], ["bravo", "alpha"])
+
+
 class SnapshotTests(unittest.TestCase):
     def test_snapshot_lists_open_holds_and_the_pool(self) -> None:
         manager = HoldManager(TIMINGS)
