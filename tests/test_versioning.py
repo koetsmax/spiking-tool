@@ -1,49 +1,68 @@
-"""Tests for the version scheme (YYYY.WW[.Rev]) and scripts/bump_version.py."""
+"""Tests for the version scheme (YYYY.WW[.Rev]) and the release scripts, as in Ashen Macros."""
 
 from __future__ import annotations
 
-import datetime as dt
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "bump_version.py"
-_spec = importlib.util.spec_from_file_location("bump_version", _SCRIPT)
-bump_version = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(bump_version)
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import bump_version  # noqa: E402
+import get_version  # noqa: E402
+import release  # noqa: E402
+
+from spiking_tool import client_update  # noqa: E402
 
 
-class VersionSchemeTests(unittest.TestCase):
-    def test_a_week_starts_a_train_and_every_further_build_is_a_revision(self) -> None:
-        self.assertEqual(bump_version.current_train(dt.date(2026, 12, 20)), "2026.51")
-        self.assertEqual(bump_version.current_train(dt.date(2027, 1, 3)), "2026.53")  # ISO week, not calendar year
-        self.assertEqual(bump_version.next_revision("2026.51"), "2026.51.1")
-        self.assertEqual(bump_version.next_revision("2026.51.9"), "2026.51.10")
+class VersionHelperTests(unittest.TestCase):
+    def test_parse_valid_versions(self) -> None:
+        for value in ("2026.32", "2026.32.1", "2026.32.6"):
+            match = get_version.parse_version(value)
+            self.assertEqual(match.group("year"), "2026")
 
-    def test_a_new_train_is_refused_while_the_week_has_not_changed(self) -> None:
-        self.assertEqual(bump_version.new_train("3.6.0", dt.date(2026, 12, 20)), "2026.51")
-        self.assertEqual(bump_version.new_train("2026.51.4", dt.date(2026, 12, 21)), "2026.52")
-        for current in ("2026.51", "2026.51.4"):
+    def test_parse_rejects_invalid(self) -> None:
+        for value in ("4.6.3", "26.32", "2026.99", "2026", "v2026.32", "2026.32-beta.1", "5.0.0-alpha14", "3.6.0-test9"):
             with self.assertRaises(ValueError):
-                bump_version.new_train(current, dt.date(2026, 12, 20))
+                get_version.parse_version(value)
 
-    def test_other_version_forms_are_refused(self) -> None:
-        for value in ("3.6.0", "26.51", "2026.99", "2026", "v2026.51", "2026.51-test.1", "3.6.0-test9"):
-            with self.assertRaises(ValueError, msg=value):
-                bump_version.parse_version(value)
-        with self.assertRaises(ValueError):
-            bump_version.next_revision("3.6.0")
+    def test_next_revision(self) -> None:
+        self.assertEqual(bump_version.next_revision("2026.32"), "2026.32.1")
+        self.assertEqual(bump_version.next_revision("2026.32.1"), "2026.32.2")
+        self.assertEqual(bump_version.next_revision("2026.32.9"), "2026.32.10")
 
-    def test_only_the_version_line_of_client_py_changes(self) -> None:
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "client.py"
-            path.write_bytes(b'import os\r\n\r\nVERSION = "2026.51"\r\nOTHER_VERSION = "1"\r\n')
-            self.assertEqual(bump_version.read_version(path), "2026.51")
-            bump_version.write_version("2026.51.1", path)
-            self.assertEqual(path.read_bytes(), b'import os\r\n\r\nVERSION = "2026.51.1"\r\nOTHER_VERSION = "1"\r\n')
-            with self.assertRaises(ValueError):
-                bump_version.write_version("2026.51-test.1", path)
+    def test_tag_name(self) -> None:
+        self.assertEqual(get_version.tag_name("2026.32.6"), "v2026.32.6")
+
+    def test_read_write_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "version"
+            bump_version.write_version("2026.35", path)
+            self.assertEqual(get_version.read_version(path), "2026.35")
+
+
+class ReleaseScriptTests(unittest.TestCase):
+    def test_options_can_be_written_as_in_powershell(self) -> None:
+        self.assertEqual(release.normalise(["-Bump", "rev", "-Prerelease", "-SkipPush"]), ["--bump", "rev", "--prerelease", "--skip-push"])
+        self.assertEqual(release.normalise(["--bump=train", "-prerelease", "--skip-tag", "-SkipInstaller"]), ["--bump=train", "--prerelease", "--skip-tag", "--skip-installer"])
+        self.assertEqual(release.normalise(["-Unknown", "rev"]), ["-Unknown", "rev"])
+
+    def test_the_message_is_what_the_workflow_looks_for(self) -> None:
+        self.assertRegex(release.release_message("2026.51.1", True), r"(?i)\(prerelease\)")
+        self.assertNotRegex(release.release_message("2026.51.1", False), r"(?i)prerelease")
+
+
+class ClientVersionTests(unittest.TestCase):
+    def test_the_client_reads_the_version_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(client_update.read_local_version(tmp), "0.0.0")  # no file: any release is newer
+            bump_version.write_version("2026.51.3", Path(tmp) / "version")
+            self.assertEqual(client_update.read_local_version(tmp), "2026.51.3")
+
+    def test_the_version_in_the_repo_is_one_the_scripts_accept(self) -> None:
+        get_version.parse_version(client_update.read_local_version())
 
 
 if __name__ == "__main__":

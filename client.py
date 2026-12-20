@@ -20,7 +20,7 @@ from spiking_tool import startup_task
 from spiking_tool.audio_mute import mute_outputs
 from spiking_tool.auto_signin import ensure_auto_signin
 from spiking_tool.bundled_templates import bundled_templates_dir, unpack_templates
-from spiking_tool.client_update import maybe_update_client
+from spiking_tool.client_update import maybe_update_client, read_local_version
 from spiking_tool.client_logging import client_logs_dir, install_client_logging
 from spiking_tool.console_session import ConsoleSessionKeeper, is_remote_session
 from spiking_tool.display_check import check_display
@@ -30,9 +30,8 @@ from spiking_tool.virtual_display import ensure_virtual_display
 from spiking_tool.wake_setup import ensure_wake_on_lan
 from spiking_tool.win_console import disable_quick_edit, hide_console_window
 
-# YYYY.WW for the first build of an ISO week, YYYY.WW.Rev for every build after it. The tag
-# of a build is exactly this value. scripts/bump_version.py sets it.
-VERSION = "2026.51"
+# From the version file in the repo, which is packed into client.exe (scripts/release.py).
+VERSION = read_local_version()
 RECONNECT_DELAY_SECONDS = 3
 # Before the first successful connection (a PC that has just booted may have no network yet).
 STARTUP_RETRY_DELAY_SECONDS = 10

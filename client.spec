@@ -10,6 +10,8 @@ ROOT = SPECPATH
 
 datas = [
     (os.path.join(ROOT, 'afk', 'v2', 'anti-afk-v2.exe'), 'anti-afk-v2.exe'),
+    # The client's version (spiking_tool/client_update.py, read_local_version).
+    (os.path.join(ROOT, 'version'), '.'),
 ]
 
 # The template pictures. The client writes them into img\ beside itself at start

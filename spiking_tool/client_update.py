@@ -8,12 +8,13 @@ an update never interrupts a hold or a spike. Builds come from the GitHub releas
 * With ``update_prereleases = true`` in config.toml it follows the release with the highest
   version of all, pre-releases (the test builds) included.
 
-Either way it updates only when that release's version is higher than its own ``VERSION``.
-Versions follow the scheme of Ashen Macros: ``YYYY.WW`` (ISO year and week) for the first
-build of a week and ``YYYY.WW.Rev`` for every build after it, so each build has its own
-number and a test build differs from a rollout only by GitHub's pre-release mark. They are
-compared as numbers (``2026.51.10`` is higher than ``2026.51.9``), and the releases from
-before this scheme (``3.5.2``) are lower than all of them. GitHub's own order of the release
+Either way it updates only when that release's version is higher than its own.
+Versions and releases follow Ashen Macros: the version is in the ``version`` file in the
+repo, ``YYYY.WW`` (ISO year and week) for the first build of a week and ``YYYY.WW.Rev`` for
+every build after it; the tag is ``v`` plus the version; a release is a pre-release when the
+tag's message says ``(prerelease)`` (``scripts/release.py``). Versions are compared as
+numbers (``2026.51.10`` is higher than ``2026.51.9``), and the releases from before this
+scheme (``3.5.2``) are lower than all of them. GitHub's own order of the release
 list is never used: it is not by version (it had ``3.6.0-test9`` before ``3.6.0-test12``).
 
 The download is checked against the size, and the SHA-256 when GitHub gives one, that the
@@ -171,6 +172,24 @@ def parse_release(raw: Any) -> Optional[Release]:
                 prerelease=bool(raw.get("prerelease")),
             )
     return None
+
+
+VERSION_FILE = "version"
+UNKNOWN_VERSION = "0.0.0"
+
+
+def read_local_version(folder: Optional[str] = None) -> str:
+    """
+    This client's version: the ``version`` file packed into client.exe, or the one in the
+    repo when running from source. ``0.0.0`` when the file cannot be read.
+    """
+    if folder is None:
+        folder = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(folder, VERSION_FILE), encoding="utf-8") as handle:
+            return handle.read().strip() or UNKNOWN_VERSION
+    except OSError:
+        return UNKNOWN_VERSION
 
 
 _VERSION = re.compile(r"[vV]?(\d+(?:\.\d+)*)")
@@ -344,7 +363,7 @@ def _launch_swap(updater_dir: str, new_exe: str, current_exe: str) -> None:
 
 def maybe_update_client(running: str, *, prereleases: bool = False) -> bool:
     """
-    Install a newer build when there is one. ``running`` is this client's ``VERSION``.
+    Install a newer build when there is one. ``running`` is this client's version.
 
     Returns True when the current process should exit so the swap script can replace it.
     """

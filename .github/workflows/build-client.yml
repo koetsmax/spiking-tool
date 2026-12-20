@@ -1,57 +1,71 @@
 # Builds client.exe on a Windows runner, so no Windows PC is needed to build the client.
+# The scheme is the one of Ashen Macros 2.0.
 #
-#   Push a tag (git tag 3.6.0-test1 && git push origin 3.6.0-test1)
-#       -> builds the exe from that commit and publishes it as a PRE-RELEASE with client.exe attached.
+#   Push a tag that is VERSION in client.py (python scripts/bump_version.py --rev --release)
+#       -> builds the exe from that commit and publishes it as a release with client.exe attached.
 #          Download: https://github.com/koetsmax/spiking-tool/releases/download/<tag>/client.exe
-#          Packaged clients only update themselves to the release marked "Latest", so a
-#          pre-release reaches no PC by itself. To roll a version out to every client, untick
-#          "Set as a pre-release" on the release page of the tag that equals VERSION (e.g. 3.6.0).
+#          The release becomes "Latest", and every packaged client updates to it at its next start.
+#   Push a tag whose message contains "(prerelease)" (add --prerelease to the command above)
+#       -> the same build, published as a PRE-RELEASE. Only clients with
+#          update_prereleases = true in config.toml update to it.
 #   Run it by hand (Actions tab > Build client > Run workflow, pick a branch)
 #       -> builds the exe and keeps it as a downloadable artifact of the run. No release.
 name: Build client
-
+ 
 on:
   push:
     tags: ["*"]
   workflow_dispatch:
-
+ 
 permissions:
   contents: write
-
+ 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      # vgamepad's installer would otherwise open the ViGEmBus driver setup and wait for a click.
-      VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true"
     steps:
       - uses: actions/checkout@v7
-
+ 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-
-      - name: Check the tag belongs to VERSION in client.py
+ 
+      - name: Check the tag and read whether it is a pre-release
+        id: release
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           $version = (Select-String -Path client.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           $tag = $env:GITHUB_REF_NAME
-          if ($tag -ne $version -and -not $tag.StartsWith("$version-")) {
-            throw "Tag $tag does not match VERSION $version in client.py. Use $version or $version-<anything>."
+          $fromTag = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
+          if ($fromTag -ne $version) {
+            throw "Tag $tag does not match VERSION $version in client.py. Set VERSION with scripts/bump_version.py and tag exactly that value."
           }
-
+ 
+          # The tag's own message decides; without one (a tag made with plain "git tag"), the
+          # message of the tagged commit. The checkout does not always bring the tag's message
+          # along, so it is fetched here.
+          git fetch origin "refs/tags/${tag}:refs/tags/${tag}" --force 2>$null
+          $message = (git tag -l --format="%(contents)" $tag 2>$null | Out-String).Trim()
+          if (-not $message) {
+            $message = (git log -1 --pretty=%B $tag 2>$null | Out-String).Trim()
+          }
+          $prerelease = $message -match "(?i)\(prerelease\)"
+          Write-Output "Tag message: $message"
+          Write-Output "Pre-release: $prerelease"
+          "prerelease=$($prerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+ 
       - name: Install dependencies
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
+ 
       - name: Build client.exe
         shell: pwsh
         run: pyinstaller --noconfirm client.spec
-
+ 
       - name: Check the exe
         shell: pwsh
         run: |
@@ -59,21 +73,29 @@ jobs:
           Write-Output "dist\client.exe is $size bytes"
           # The client's updater refuses a download under 5 MB.
           if ($size -lt 5000000) { throw "client.exe is too small to be a real build" }
-
-      - name: Publish as a pre-release
+ 
+      - name: Publish the release
         if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$env:GITHUB_REF_NAME" dist/client.exe
-          --verify-tag --prerelease
-          --title "$env:GITHUB_REF_NAME"
-          --notes "Client build from commit $env:GITHUB_SHA. Pre-release: clients do not update to it by themselves."
-
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:PRERELEASE -eq "true") {
+            $channel = "--prerelease"
+            $notes = "Client build from commit $env:GITHUB_SHA. Pre-release: only clients with update_prereleases = true update to it."
+          } else {
+            $channel = "--latest"
+            $notes = "Client build from commit $env:GITHUB_SHA. Every client updates to it at its next start."
+          }
+          gh release create $tag dist/client.exe --verify-tag $channel --title $tag --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw "The release $tag could not be published" }
+ 
       - name: Keep the exe as an artifact
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: client-exe
           path: dist/client.exe
+ 
